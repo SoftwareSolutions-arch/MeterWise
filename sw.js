@@ -1,5 +1,5 @@
 // Reconstructed local service worker; not the original Sites file.
-const CACHE = "meterwise-local-v1";
+const CACHE = "meterwise-local-v2";
 const FILES = [
   "./",
   "./index.html",
@@ -12,13 +12,11 @@ const FILES = [
   "./icon-maskable.png",
 ];
 self.addEventListener("install", (e) =>
-  e.waitUntil(
-    caches
-      .open(CACHE)
-      .then((c) => c.addAll(FILES))
-      .then(() => self.skipWaiting()),
-  ),
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES))),
 );
+self.addEventListener("message", (e) => {
+  if (e.data && e.data.type === "SKIP_WAITING") self.skipWaiting();
+});
 self.addEventListener("activate", (e) =>
   e.waitUntil(
     caches
@@ -40,8 +38,29 @@ self.addEventListener("fetch", (e) => {
   )
     return;
   if (e.request.mode === "navigate") {
-    e.respondWith(fetch(e.request).catch(() => caches.match("./index.html")));
+    e.respondWith(
+      fetch(e.request)
+        .then((res) => {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put("./index.html", copy));
+          return res;
+        })
+        .catch(() => caches.match("./index.html")),
+    );
     return;
   }
-  e.respondWith(caches.match(e.request).then((r) => r || fetch(e.request)));
+  e.respondWith(
+    caches.match(e.request).then((cached) => {
+      const network = fetch(e.request)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put(e.request, copy));
+          }
+          return res;
+        })
+        .catch(() => cached);
+      return cached || network;
+    }),
+  );
 });

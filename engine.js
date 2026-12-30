@@ -46,13 +46,25 @@
     }
     return out;
   };
+  const DEFAULT_TARIFF = () => ({
+    enabled: false,
+    currency: "₹",
+    fixedCharge: 0,
+    slabs: [
+      { upTo: 100, rate: 4.5 },
+      { upTo: 200, rate: 6 },
+      { upTo: null, rate: 8 },
+    ],
+  });
+  const defaultFloor = (id) =>
+    id === "narendra" ? "Ground Floor" : id === "umang" ? "First Floor" : "";
   const boundary = (rs, date) => {
     const exact = rs.find((r) => r.date === date);
     if (exact) return { value: exact.value, kind: "confirmed", date };
     const before = rs.filter((r) => r.date < date).at(-1),
       after = rs.find((r) => r.date > date);
     if (!before) return null;
-    if (after)
+    if (after && !after.reset)
       return {
         value:
           before.value +
@@ -65,11 +77,61 @@
     return {
       value: before.value,
       kind: "estimated",
-      method: "Last recorded value before boundary",
+      method: after?.reset
+        ? "Last recorded value before boundary (meter reset follows)"
+        : "Last recorded value before boundary",
       date,
     };
   };
   const rounded = (v) => Math.round(v * 1e9) / 1e9;
+  function consumedBetween(rs, o, terminal) {
+    const resets = rs.filter(
+      (r) => r.reset && r.date > o.date && r.date <= terminal.date,
+    );
+    if (!resets.length) return Math.max(0, rounded(terminal.value - o.value));
+    let total = 0,
+      segStart = o.value,
+      segDate = o.date;
+    for (const rr of resets) {
+      const prev = rs
+        .filter((r) => r.date < rr.date && r.date >= segDate)
+        .at(-1);
+      if (prev) total += Math.max(0, prev.value - segStart);
+      segStart = rr.value;
+      segDate = rr.date;
+    }
+    total += Math.max(0, terminal.value - segStart);
+    return rounded(total);
+  }
+  function estimateBill(kwh, tariff) {
+    if (
+      !tariff ||
+      !tariff.enabled ||
+      kwh === null ||
+      kwh === undefined ||
+      !Number.isFinite(kwh) ||
+      kwh < 0
+    )
+      return null;
+    const slabs = [...(tariff.slabs || [])].sort(
+      (a, b) => (a.upTo ?? Infinity) - (b.upTo ?? Infinity),
+    );
+    let rem = kwh,
+      prevUpTo = 0,
+      energy = 0;
+    for (const slab of slabs) {
+      const cap =
+        slab.upTo === null || slab.upTo === undefined
+          ? Infinity
+          : Math.max(0, slab.upTo - prevUpTo);
+      const units = Math.min(rem, cap);
+      energy += units * slab.rate;
+      rem -= units;
+      if (slab.upTo !== null && slab.upTo !== undefined) prevUpTo = slab.upTo;
+      if (rem <= 0) break;
+    }
+    return rounded(energy + (Number(tariff.fixedCharge) || 0));
+  }
   function calculate(s, m, c, asOf = today()) {
     const rs = readings(s, m),
       o = boundary(rs, c.start),
@@ -86,7 +148,7 @@
         ? end
         : last;
     const known = !!(o && terminal),
-      consumed = known ? Math.max(0, rounded(terminal.value - o.value)) : null,
+      consumed = known ? consumedBetween(rs, o, terminal) : null,
       elapsed = known ? days(c.start, terminal.date) : 0,
       total = days(c.start, c.end),
       remaining = known ? rounded(c.target - consumed) : null,
@@ -101,7 +163,7 @@
           : null,
       previous = last ? rs.filter((r) => r.date < last.date).at(-1) : null,
       recent =
-        previous && last
+        previous && last && !last.reset
           ? (last.value - previous.value) / days(previous.date, last.date)
           : null;
     const complete =
@@ -149,6 +211,12 @@
       throw Error("Choose a date from the first cycle start through today.");
     if (typeof r.value !== "number" || !Number.isFinite(r.value) || r.value < 0)
       throw Error("Enter a valid non-negative cumulative reading.");
+    if (r.note !== undefined && r.note !== null) {
+      if (typeof r.note !== "string" || r.note.length > 200)
+        throw Error("Reading note must be 200 characters or fewer.");
+    }
+    if (r.reset && r.date === m.plans[0].start)
+      throw Error("Initial opening reading cannot be marked as a meter reset.");
     const rs = readings(s, m).filter((x) => x.id !== ignore);
     if (rs.some((x) => x.date === r.date))
       throw Error(
@@ -156,15 +224,15 @@
       );
     const prev = rs.filter((x) => x.date < r.date).at(-1),
       next = rs.find((x) => x.date > r.date);
-    if (prev && r.value < prev.value)
+    if (prev && !r.reset && r.value < prev.value)
       throw Error(
         "Reading cannot be lower than " +
           prev.value +
           " kWh on " +
           prev.date +
-          ".",
+          " unless marked as a meter reset.",
       );
-    if (next && r.value > next.value)
+    if (next && !next.reset && r.value > next.value)
       throw Error(
         "Reading cannot be higher than " +
           next.value +
@@ -173,12 +241,46 @@
           ".",
       );
   }
+  function validateTariff(t) {
+    if (t === undefined || t === null) return DEFAULT_TARIFF();
+    if (typeof t !== "object") throw Error("Invalid tariff configuration.");
+    const enabled = !!t.enabled;
+    const currency =
+      typeof t.currency === "string" && t.currency.trim()
+        ? t.currency.trim().slice(0, 6)
+        : "₹";
+    const fixedCharge = Number(t.fixedCharge ?? 0);
+    if (!Number.isFinite(fixedCharge) || fixedCharge < 0 || fixedCharge > 1e6)
+      throw Error("Invalid fixed charge.");
+    if (!Array.isArray(t.slabs) || !t.slabs.length || t.slabs.length > 10)
+      throw Error("Tariff must have 1 to 10 slabs.");
+    let prev = 0;
+    const slabs = t.slabs.map((sl, idx) => {
+      const rate = Number(sl.rate);
+      if (!Number.isFinite(rate) || rate < 0 || rate > 1e5)
+        throw Error("Invalid slab rate.");
+      const isLast = idx === t.slabs.length - 1;
+      let upTo = sl.upTo === null || sl.upTo === "" || sl.upTo === undefined
+        ? null
+        : Number(sl.upTo);
+      if (upTo === null) {
+        if (!isLast) throw Error("Only the final slab can be unlimited.");
+      } else {
+        if (!Number.isFinite(upTo) || upTo <= prev || upTo > 1e7)
+          throw Error("Slab limits must be strictly increasing.");
+        prev = upTo;
+      }
+      return { upTo, rate };
+    });
+    return { enabled, currency, fixedCharge, slabs };
+  }
   function validateBackup(s) {
     if (
       !s ||
-      s.version !== 1 ||
+      ![1, 2].includes(s.version) ||
       !Array.isArray(s.meters) ||
-      s.meters.length !== 2 ||
+      s.meters.length < 1 ||
+      s.meters.length > 20 ||
       !Array.isArray(s.readings) ||
       !s.settings
     )
@@ -192,11 +294,14 @@
     const ids = new Set();
     for (const m of s.meters) {
       if (
-        !["narendra", "umang"].includes(m.id) ||
+        typeof m.id !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,40}$/.test(m.id) ||
         ids.has(m.id) ||
         typeof m.name !== "string" ||
         !m.name.trim() ||
         m.name.length > 60 ||
+        (m.floor !== undefined &&
+          (typeof m.floor !== "string" || m.floor.length > 60)) ||
         !Array.isArray(m.plans) ||
         !m.plans.length
       )
@@ -224,6 +329,8 @@
       )
         throw Error("Initial opening reading is missing.");
     }
+    if (!s.meters.some((m) => !m.archived))
+      throw Error("At least one active meter is required.");
     const rids = new Set();
     for (const r of s.readings) {
       if (typeof r.id !== "string" || !r.id || rids.has(r.id))
@@ -241,11 +348,21 @@
       )
         throw Error("Invalid attached photo.");
     }
+    const tariff = validateTariff(s.settings.tariff);
+    const theme = ["auto", "light", "dark"].includes(s.settings.theme)
+      ? s.settings.theme
+      : "auto";
+    const firstActive = s.meters.find((m) => !m.archived)?.id || s.meters[0].id;
     return {
       version: 1,
       meters: s.meters.map((m) => ({
         id: m.id,
         name: m.name.trim(),
+        floor:
+          typeof m.floor === "string"
+            ? m.floor.trim()
+            : defaultFloor(m.id),
+        archived: !!m.archived,
         plans: m.plans.map((p) => ({
           start: p.start,
           day: p.day,
@@ -258,6 +375,8 @@
         date: r.date,
         value: r.value,
         photo: r.photo || null,
+        note: typeof r.note === "string" ? r.note.trim() : "",
+        reset: !!r.reset,
       })),
       settings: {
         reminder: s.settings.reminder,
@@ -266,7 +385,9 @@
           : null,
         lastMeter: ids.has(s.settings.lastMeter)
           ? s.settings.lastMeter
-          : "narendra",
+          : firstActive,
+        tariff,
+        theme,
       },
     };
   }
@@ -275,11 +396,15 @@
     validDate,
     days,
     month,
+    rounded,
     readings,
     cycles,
     boundary,
+    consumedBetween,
+    estimateBill,
     calculate,
     validateReading,
+    validateTariff,
     validateBackup,
   };
   if (typeof module !== "undefined") module.exports = api;

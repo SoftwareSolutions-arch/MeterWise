@@ -1,15 +1,64 @@
 :root {
     font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    color: #182639;
-    background: #e9edf2;
+    color: var(--text);
+    background: var(--bg);
     font-size: 16px;
+    --bg: #e9edf2;
+    --app-bg: #f4f6f8;
+    --card-bg: #ffffff;
+    --text: #182639;
     --navy: #142a49;
     --blue: #245489;
     --muted: #687687;
     --line: #e2e7ed;
+    --seg-bg: #e5eaf0;
+    --seg-text: #536171;
+    --input-bg: #ffffff;
+    --input-border: #cfd8e3;
+    --notice-bg: #eef3f9;
+    --notice-text: #314763;
+    --track-bg: #e7edf3;
     --green: #18784e;
     --orange: #a96009;
     --red: #bd3039
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+        --bg: #0c121b;
+        --app-bg: #111924;
+        --card-bg: #182332;
+        --text: #e7edf5;
+        --navy: #1d3a63;
+        --blue: #6aa7eb;
+        --muted: #9aa9bc;
+        --line: #273549;
+        --seg-bg: #202e42;
+        --seg-text: #aab8ca;
+        --input-bg: #131c29;
+        --input-border: #314259;
+        --notice-bg: #1c2c40;
+        --notice-text: #c7daf0;
+        --track-bg: #243245;
+    }
+}
+
+:root[data-theme="dark"] {
+    --bg: #0c121b;
+    --app-bg: #111924;
+    --card-bg: #182332;
+    --text: #e7edf5;
+    --navy: #1d3a63;
+    --blue: #6aa7eb;
+    --muted: #9aa9bc;
+    --line: #273549;
+    --seg-bg: #202e42;
+    --seg-text: #aab8ca;
+    --input-bg: #131c29;
+    --input-border: #314259;
+    --notice-bg: #1c2c40;
+    --notice-text: #c7daf0;
+    --track-bg: #243245;
 }
 
 * {
@@ -17,7 +66,9 @@
 }
 
 body {
-    margin: 0
+    margin: 0;
+    color: var(--text);
+    background: var(--bg);
 }
 
 button,
@@ -84,7 +135,7 @@ small,
     max-width: 480px;
     margin: auto;
     min-height: 100dvh;
-    background: #f4f6f8;
+    background: var(--app-bg);
     box-shadow: 0 0 36px #16293e12
 }
 
@@ -92,7 +143,7 @@ header {
     position: sticky;
     top: 0;
     z-index: 10;
-    background: white;
+    background: var(--card-bg);
     border-bottom: 1px solid var(--line);
     padding: calc(14px + env(safe-area-inset-top)) 16px 14px;
     display: flex;
@@ -127,13 +178,13 @@ header {
 
 .iconbtn {
     border: 1px solid var(--line);
-    background: white;
+    background: var(--card-bg);
     border-radius: 10px;
     width: 42px;
     height: 42px;
     display: grid;
     place-items: center;
-    color: var(--navy);
+    color: var(--text);
     flex: none
 }
 
@@ -174,7 +225,7 @@ main {
 }
 
 .card {
-    background: white;
+    background: var(--card-bg);
     border: 1px solid var(--line);
     border-radius: 13px;
     padding: 15px;
@@ -683,7 +734,8 @@ dialog {
     border: 1px solid var(--line);
     border-radius: 14px;
     padding: 18px;
-    color: #182639
+    background: var(--card-bg);
+    color: var(--text)
 }
 
 dialog::backdrop {
@@ -706,6 +758,112 @@ dialog .row button {
     padding: 30px;
     text-align: center;
     color: var(--muted)
+}
+
+.checkrow {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    margin: 0
+}
+
+.checkrow input[type=checkbox] {
+    width: 18px;
+    height: 18px;
+    flex: none;
+    accent-color: var(--navy)
+}
+
+.slab-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    gap: 8px;
+    align-items: center
+}
+
+.badge-reset {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--notice-bg);
+    color: var(--notice-text);
+    font-weight: 600
+}
+
+.note-text {
+    margin-top: 4px;
+    font-style: italic
+}
+
+.danger-text {
+    color: var(--red)
+}
+
+.trendrow i.safe {
+    background: #279364
+}
+
+.trendrow i.caution {
+    background: #d8902b
+}
+
+.trendrow i.risk {
+    background: #cf4751
+}
+
+.seg {
+    background: var(--seg-bg)
+}
+
+.seg button {
+    color: var(--seg-text)
+}
+
+.seg button.active {
+    background: var(--card-bg);
+    color: var(--text)
+}
+
+.progress {
+    background: var(--track-bg)
+}
+
+.notice {
+    background: var(--notice-bg);
+    color: var(--notice-text)
+}
+
+.secondary {
+    background: var(--card-bg);
+    border-color: var(--line);
+    color: var(--text)
+}
+
+.danger {
+    background: var(--card-bg)
+}
+
+input:not([type=file]),
+select {
+    background: var(--input-bg);
+    border-color: var(--input-border);
+    color: var(--text)
+}
+
+.nav {
+    background: var(--card-bg)
+}
+
+.nav button {
+    background: var(--card-bg);
+    color: var(--muted)
+}
+
+.nav button.active {
+    color: var(--text);
+    background: var(--seg-bg)
 }
 
 @media(max-width:360px) {
