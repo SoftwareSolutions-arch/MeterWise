@@ -66,9 +66,9 @@ const icons = {
 let db,
   s = null,
   page = "dashboard",
+  summary = null,
   selected = "both",
   hf = "both",
-  hc = "active",
   draft = null,
   setupDraft = null,
   installPrompt = null,
@@ -88,32 +88,73 @@ function toast(msg) {
 function error(e) {
   toast(e?.message || String(e));
 }
+let photoIds = new Set();
+let revision = 0;
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open("meterwise-local", 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("app");
-    req.onsuccess = () => resolve(req.result);
+    const req = indexedDB.open("meterwise-local", 2);
+    req.onblocked = () => toast("Close other MeterWise tabs to upgrade storage.");
+    req.onupgradeneeded = (event) => {
+      const photos = req.result.createObjectStore("photos");
+      if (!event.oldVersion) {
+        req.result.createObjectStore("app");
+        return;
+      }
+      // Both stores roll back together if the upgrade fails.
+      const app = req.transaction.objectStore("app");
+      const read = app.get("state");
+      read.onsuccess = () => {
+        const state = read.result;
+        if (!state) return;
+        for (const r of state.readings) {
+          if (r.photo) photos.add(r.photo, r.id);
+          delete r.photo;
+        }
+        app.put(state, "state");
+      };
+    };
+    req.onsuccess = () => {
+      req.result.onversionchange = () => req.result.close();
+      resolve(req.result);
+    };
     req.onerror = () => reject(req.error);
   });
 }
-function readDB() {
+function readDB(store, key) {
   return new Promise((resolve, reject) => {
-    const req = db.transaction("app").objectStore("app").get("state");
-    req.onsuccess = () => resolve(req.result || null);
+    const source = db.transaction(store).objectStore(store);
+    const req = key === undefined ? source.getAllKeys() : source.get(key);
+    req.onsuccess = () => resolve(req.result ?? null);
     req.onerror = () => reject(req.error);
   });
 }
-function writeDB(value) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction("app", "readwrite");
-    tx.objectStore("app").put(value, "state");
+async function readPhoto(id) {
+  if (!photoIds.has(id)) return null;
+  const photo = await readDB("photos", id);
+  if (!photo) throw Error("Photo unavailable. Reload MeterWise and try again.");
+  return photo;
+}
+async function commit(next, { replace = false, editedId } = {}) {
+  revision++;
+  const ids = new Set();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(["app", "photos"], "readwrite");
+    const photos = tx.objectStore("photos");
+    if (replace || !next) photos.clear();
+    for (const r of next?.readings || []) {
+      if (r.photo) photos.put(r.photo, r.id);
+      if (r.photo || (!replace && r.id !== editedId && photoIds.has(r.id)))
+        ids.add(r.id);
+      delete r.photo;
+    }
+    if (!replace && next) {
+      for (const id of photoIds) if (!ids.has(id)) photos.delete(id);
+    }
+    tx.objectStore("app").put(next, "state");
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error || Error("Storage failed."));
   });
-}
-async function commit(next) {
-  await writeDB(next);
+  photoIds = ids;
   s = next;
   applyTheme(s?.settings?.theme || "auto");
 }
@@ -162,38 +203,70 @@ const metric = (label, value) =>
   '</div><div class="metric">' +
   esc(value) +
   "</div></div>";
-const seg = (value, action, includeArchived = false) => {
+const palette = [
+  ["Blue", 216], ["Violet", 264], ["Teal", 181], ["Rose", 332],
+  ["Indigo", 236], ["Ocean", 197], ["Orchid", 290], ["Slate", 210],
+  ["Berry", 315], ["Turquoise", 172], ["Denim", 207], ["Purple", 277],
+  ["Iris", 248], ["Lagoon", 188], ["Plum", 303], ["Azure", 220],
+  ["Pine", 164], ["Lavender", 257], ["Midnight", 230], ["Ice", 193],
+];
+const meterIcons = {
+  initials: "",
+  home: svg('<path d="M3 10 12 3l9 7v11H3zM9 21v-8h6v8"/>'),
+  building: svg('<path d="M5 21V3h14v18M3 21h18M9 7h1m4 0h1m-6 4h1m4 0h1m-6 4h1m4 0h1"/>'),
+  bolt: icons.bolt,
+  shop: svg('<path d="M3 10 5 4h14l2 6M5 12v9h14v-9M3 10q3 5 6 0 3 5 6 0 3 5 6 0M9 21v-5h6v5"/>'),
+  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>'),
+};
+function tone(m) {
+  return `style="--h:${palette[m.color][1]};--sat:${m.color === 7 ? 22 : 66}%"`;
+}
+function avatar(m) {
+  const initials = m.name.split(/\s+/).slice(0, 2).map((word) => [...word][0]).join("");
+  return `<span class="avatar" aria-hidden="true">${meterIcons[m.icon] || esc(initials.toUpperCase())}</span>`;
+}
+function identity(m) {
+  const index = s.meters.findIndex((item) => item.id === m.id) + 1;
+  return `<div class="identity">${avatar(m)}<div><strong>${esc(m.name)}</strong>
+    <small>${esc(m.floor ? m.floor + " · " : "")}Meter ${String(index).padStart(2, "0")}${m.archived ? " · Archived" : ""}</small></div></div>`;
+}
+function appearance(m) {
+  return `<div class="split field">
+    <div><label for="color-${m.id}">Meter color</label><select id="color-${m.id}">
+      ${palette.map(([name], i) => `<option value="${i}" ${i === m.color ? "selected" : ""}>${name}</option>`).join("")}
+    </select></div>
+    <div><label for="icon-${m.id}">Meter icon</label><select id="icon-${m.id}">
+      ${Object.keys(meterIcons).map((key) => `<option value="${key}" ${key === m.icon ? "selected" : ""}>${key[0].toUpperCase() + key.slice(1)}</option>`).join("")}
+    </select></div></div>`;
+}
+function seg(value, action, includeArchived = false) {
   const list = includeArchived ? s.meters : activeMeters();
   if (list.length <= 1) return "";
-  const allLabel = list.length === 2 ? "Both" : "All";
-  return (
-    '<div class="seg" aria-label="Meter filter">' +
-    [{ id: "both", name: allLabel }, ...list]
-      .map(
-        (m) =>
-          '<button class="' +
-          (value === m.id ? "active" : "") +
-          '" aria-pressed="' +
-          (value === m.id) +
-          '" data-action="' +
-          action +
-          '" data-id="' +
-          esc(m.id) +
-          '">' +
-          esc(m.name) +
-          "</button>",
-      )
-      .join("") +
-    "</div>"
-  );
-};
+  const label = (m) => {
+    const duplicate = list.some((other) => other !== m && other.name === m.name);
+    return esc(m.name) + (duplicate ? " · " + (s.meters.indexOf(m) + 1) : "");
+  };
+  return `<div class="seg" role="group" aria-label="Meter filter">
+    ${[null, ...list].map((m) => {
+      const id = m?.id || "both";
+      return `<button class="${m ? "tint" : ""}" ${m ? tone(m) : ""}
+        aria-pressed="${value === id}" data-action="${action}" data-id="${id}">
+        ${m ? avatar(m) + label(m) : meterIcons.home + " All meters"}</button>`;
+    }).join("")}</div>
+    ${list.length > 4 ? `<select id="meterJump" aria-label="Jump to meter">
+      <option value="both">All meters</option>
+      ${list.map((m) => `<option value="${m.id}" ${value === m.id ? "selected" : ""}>
+        ${s.meters.indexOf(m) + 1} · ${esc(m.name)} ${esc(m.floor)}</option>`).join("")}
+    </select>` : ""}`;
+}
 function navTo(p) {
+  const pageBeforeAdd = page;
   page = p;
   if (p === "add" && !draft) {
     const am = activeMeters();
-    const defaultMeter = am.some((m) => m.id === s.settings.lastMeter)
-      ? s.settings.lastMeter
-      : am[0]?.id || s.meters[0].id;
+    const preferred = pageBeforeAdd === "history" ? hf : selected;
+    const defaultMeter = am.find((m) => m.id === preferred)?.id ||
+      am.find((m) => m.id === s.settings.lastMeter)?.id || am[0].id;
     draft = {
       meter: defaultMeter,
       date: today(),
@@ -254,7 +327,9 @@ function render() {
         ? addView()
         : page === "history"
           ? historyView()
-          : settingsView();
+          : page === "summary"
+            ? summaryView()
+            : settingsView();
   bind();
 }
 function initSetupDraft() {
@@ -296,7 +371,7 @@ function setupView() {
     setupDraft
       .map(
         (m, i) =>
-          '<section class="card"><div class="row between"><h2>Meter ' +
+          `<section class="card panel tint" ${tone({ color: i })}><div class="row between"><h2>Meter ` +
           (i + 1) +
           '</h2>' +
           (setupDraft.length > 1
@@ -356,65 +431,44 @@ function meterCard(m, x, c) {
     estBill = tariff?.enabled ? E.estimateBill(x.consumed, tariff) : null,
     projBill = tariff?.enabled ? E.estimateBill(x.projected, tariff) : null,
     lastClosed = m.closedCycles?.at(-1);
+  const pct = actual ? x.consumed / c.target * 100 : 0;
   return (
-    '<article class="card"><div class="row between meter-top"><div><h2>' +
-    esc(m.name) +
-    '</h2><p class="small">' +
-    (fl ? esc(fl) + " · " : "") +
-    dt(c.start) +
-    " – " +
-    dt(c.end) +
-    "</p></div>" +
-    pill(x.status) +
-    '</div><div class="rule"></div><div class="row between"><div><div class="metric-label">' +
-    (est ? "Estimated cycle usage" : "Measured cycle usage") +
-    '</div><div class="value">' +
-    fmt(x.consumed) +
-    " <sub>/ " +
-    fmt(c.target) +
-    ' kWh</sub></div></div><div style="text-align:right"><div class="metric-label">' +
-    (x.overdueDays > 0 ? "Overdue" : "Days left") +
-    '</div><div class="metric">' +
-    (x.overdueDays > 0 ? x.overdueDays + "d" : x.daysLeft) +
-    '</div></div></div><div class="progress" aria-label="Consumption progress"><i class="' +
-    statClass(x.status) +
-    '" style="width:' +
-    Math.max(0, Math.min(100, actual ? (x.consumed / c.target) * 100 : 0)) +
-    '%"></i></div><div class="row between small"><span>' +
-    (!actual
-      ? "Awaiting reading"
-      : x.remaining < 0
-        ? fmt(-x.remaining) + " units exceeded"
-        : fmt(x.remaining) + " units remaining") +
-    "</span><span>" +
-    (!actual ? "—" : fmt((x.consumed / c.target) * 100, 1) + "%") +
-    '</span></div><div class="rule"></div><div class="metrics">' +
-    metric("Average / day", fmt(x.avg) + " kWh") +
-    metric("Recent rate / day", fmt(x.recent) + " kWh") +
-    metric("Projected total", fmt(x.projected) + " kWh") +
-    metric("Recommended max / day", fmt(x.recommended) + " kWh") +
-    metric("Latest meter reading", fmt(latest?.value) + " kWh") +
-    metric("Last reading", dt(latest?.date)) +
-    (tariff?.enabled
-      ? metric("Est. bill so far", fmtMoney(estBill, tariff)) +
-        metric("Projected bill", fmtMoney(projBill, tariff))
-      : "") +
-    '</div><div class="rule"></div><div class="small">Opening: ' +
-    fmt(x.o?.value) +
-    " kWh · " +
-    (x.o?.kind === "estimated" ? "Estimated" : x.o ? "Confirmed" : "Missing") +
-    "</div>" +
-    (lastClosed
-      ? '<div class="small" style="margin-top:4px">Last closed: ' +
-        fmt(lastClosed.consumed) +
-        " / " +
-        fmt(lastClosed.target) +
-        " kWh · " +
-        dt(lastClosed.end) +
-        " (" +
-        fmt(lastClosed.closingValue) +
-        " kWh)</div>"
-      : "") +
+    `<article class="card tint panel meter-card" ${tone(m)}>
+      <div class="row between">${identity(m)}${pill(x.status)}</div>
+      <div class="row between usage">
+        <div class="value">${est ? "≈ " : ""}${fmt(x.consumed)} <sub>/ ${fmt(c.target)} kWh</sub></div>
+        <b>${actual ? fmt(pct, 1) + "%" : "—"}</b>
+      </div>
+      <div class="progress"><i style="width:${Math.min(100, pct)}%"></i></div>
+      <div class="quick">
+        ${metric(x.remaining < 0 ? "Over limit" : "Remaining", actual ? fmt(Math.abs(x.remaining)) + " kWh" : "—")}
+        ${metric("Daily avg", x.avg === null ? "—" : fmt(x.avg) + " kWh")}
+        ${metric(x.overdueDays ? "Overdue" : "Days left", (x.overdueDays || x.daysLeft) + " d")}
+      </div>
+      <div class="row between wrap small latest">
+        <span>Last ${dt(latest?.date)} · ${fmt(latest?.value, 5)} kWh</span>
+        ${tariff?.enabled ? `<b>Est. ${esc(fmtMoney(estBill, tariff))}</b>` : ""}
+      </div>
+      <div class="card-actions">
+        <button class="primary accent" data-action="newreading" data-id="${m.id}">${icons.add} Add reading</button>
+        <button class="secondary" data-action="details" aria-expanded="false" aria-controls="more-${m.id}">Details ${icons.back}</button>
+      </div>
+      <div id="more-${m.id}" class="more" hidden>
+        <p class="small">${dt(c.start)} – ${dt(c.end)} · ${est ? "Estimated" : "Measured"} usage</p>
+        <div class="metrics">
+          ${metric("Opening reading", fmt(x.o?.value, 5) + " kWh")}
+          ${metric("Recent rate / day", fmt(x.recent) + " kWh")}
+          ${metric("Projected total", fmt(x.projected) + " kWh")}
+          ${metric("Recommended max / day", fmt(x.recommended) + " kWh")}
+          ${tariff?.enabled ? metric("Projected bill", fmtMoney(projBill, tariff)) : ""}
+        </div>
+        ${lastClosed ? `<p class="small">Last closed ${dt(lastClosed.end)} · ${fmt(lastClosed.consumed)} / ${fmt(lastClosed.target)} kWh · Final reading ${fmt(lastClosed.closingValue)} kWh</p>` : ""}
+        <div class="reminders">
+          <button class="textbtn" data-action="cycle-ics" data-id="${m.id}">Add cycle reminder (.ics)</button>
+          <button class="textbtn" data-action="weekly-ics" data-id="${m.id}">Weekly reading (.ics)</button>
+        </div>
+        <button class="secondary full" data-action="close-cycle" data-id="${m.id}">Close cycle</button>
+      </div>` +
     (x.overdueDays > 0
       ? '<div class="notice warn" style="margin-top:10px">Expected renewal (' +
         dt(c.end) +
@@ -440,18 +494,7 @@ function meterCard(m, x, c) {
         x.stale +
         " days old. Add an updated reading.</div>"
       : "") +
-    (latest && latest.date < today()
-      ? '<p class="small" style="margin-top:10px">Calculations use recorded readings through ' +
-        dt(latest.date) +
-        ". No usage is assumed after that date.</p>"
-      : "") +
-    '<div class="split" style="margin-top:12px"><button class="secondary" data-action="newreading" data-id="' +
-    esc(m.id) +
-    '">' +
-    icons.add +
-    ' Add reading</button><button class="secondary" data-action="close-cycle" data-id="' +
-    esc(m.id) +
-    '">Close cycle</button></div></article>'
+    "</article>"
   );
 }
 function recs(arr) {
@@ -607,42 +650,20 @@ function dashboard() {
       : "") +
     seg(selected, "select") +
     (selected === "both" && am.length > 1
-      ? '<section class="card hero"><h2>Combined measured consumption</h2><div class="big">' +
-        (possible ? fmt(partial) : "—") +
-        " <small>/ " +
-        fmt(totalTarget) +
-        ' kWh</small></div><p class="small">' +
-        (known
-          ? same
-            ? "Current billing cycle"
-            : "Separate active billing cycles"
-          : "Partial total · " +
-            possible +
-            " of " +
-            am.length +
-            " meters with confirmed cycle usage") +
-        '</p><div class="split">' +
-        metric(
-          "Remaining capacity",
-          known ? fmt(capacity) + " kWh" : "Unavailable",
-        ) +
-        metric(
-          "Meters at risk",
-          arr.filter((a) => ["At Risk", "Limit Exceeded"].includes(a.x.status))
-            .length +
-            " of " +
-            am.length,
-        ) +
-        (tariff?.enabled && possible
-          ? metric("Est. combined bill", fmtMoney(totalBill, tariff))
-          : "") +
-        '</div><p class="small" style="margin-top:10px">Each meter has its own limit. Combined capacity cannot offset an exceeded meter.</p>' +
-        (!same
-          ? '<p class="small" style="margin-top:5px">Meters have different billing periods.</p>'
-          : "") +
-        "</section>"
-      : "") +
-    shown.map((a) => meterCard(a.m, a.x, a.c)).join("") +
+      ? `<section class="card hero">
+        <div class="row between"><h2>Household overview</h2><span>${am.length} meters</span></div>
+        <div class="row between"><div class="big">${possible ? fmt(partial) : "—"} <small>/ ${fmt(totalTarget)} kWh</small></div>
+          ${known ? `<b>${fmt(partial / totalTarget * 100, 1)}%</b>` : "Partial"}</div>
+        <div class="progress"><i style="width:${Math.min(100, partial / totalTarget * 100)}%"></i></div>
+        <div class="row between wrap small">
+          <span>${known ? fmt(capacity) + " kWh left across meters" : `${possible} of ${am.length} confirmed`}</span>
+          ${tariff?.enabled && possible ? `<strong>Est. ${esc(fmtMoney(totalBill, tariff))}</strong>` : ""}
+          <span>${arr.filter(({ x }) => ["At Risk", "Limit Exceeded"].includes(x.status)).length} at risk</span>
+        </div>
+        ${same ? "" : '<p class="small">Billing periods differ.</p>'}
+        ${arr.some(({ x }) => x.remaining < 0) ? '<p class="small">Unused units cannot offset another meter’s excess.</p>' : ""}
+      </section>` : "") +
+    `<div class="meter-grid">${shown.map((a) => meterCard(a.m, a.x, a.c)).join("")}</div>` +
     recs(shown) +
     (!s.settings.lastBackup || E.days(s.settings.lastBackup, today()) >= 30
       ? '<div class="notice">Keep a backup of your readings. <button class="textbtn" data-action="export">Export backup</button></div>'
@@ -683,30 +704,20 @@ function addView() {
       id: null,
     };
   const m = meter(draft.meter) || am[0] || s.meters[0],
-    meterList = draft.id && m.archived ? [...am, m] : am,
+    meterList = draft.id ? [m] : am,
     isInitial = !!(draft.id && draft.date === m.plans[0].start);
   return (
     '<div class="stack"><div class="sectionhead"><div><h2>' +
     (draft.id ? "Edit reading" : "Add meter reading") +
-    '</h2><p>Enter the cumulative kWh shown on your meter.</p></div></div><form id="readingForm" class="stack"><section class="card"><div class="field"><label for="meter">Meter</label><select id="meter" name="meter" ' +
-    (draft.id ? "disabled" : "") +
-    ">" +
-    meterList
-      .map((a) => {
-        const fl = floor(a);
-        return (
-          '<option value="' +
-          esc(a.id) +
-          '" ' +
-          (a.id === m.id ? "selected" : "") +
-          ">" +
-          esc(a.name) +
-          (fl ? " · " + esc(fl) : "") +
-          "</option>"
-        );
-      })
-      .join("") +
-    '</select></div><div class="field"><label for="rdate">Reading date</label><input id="rdate" type="date" required max="' +
+    `</h2><p>Enter the cumulative kWh shown on your meter.</p></div></div>
+    <form id="readingForm" class="stack tint" ${tone(m)}>
+      <div class="picker" role="group" aria-label="Meter">
+        ${meterList.map((item) => `<button type="button" class="tint" ${tone(item)}
+          aria-pressed="${item.id === m.id}" data-action="pick" data-id="${item.id}">
+          ${identity(item)}${item.id === m.id ? '<span class="chosen">✓ Selected</span>' : ""}
+        </button>`).join("")}
+      </div>
+      <section class="card panel"><div class="field"><label for="rdate">Reading date</label><input id="rdate" type="date" required max="` +
     today() +
     '" min="' +
     m.plans[0].start +
@@ -718,7 +729,7 @@ function addView() {
     neighborsHtml(m, draft.date, draft.id) +
     '</div><div class="field"><label for="rvalue">Cumulative meter reading (kWh)</label><input id="rvalue" type="number" step="any" min="0" inputmode="decimal" required placeholder="e.g. 12580.4" value="' +
     esc(draft.value) +
-    '"><span class="hint">Use the total shown on the meter, not units used since last reading.</span></div><div id="resetWrap" class="field"' +
+    '"><span class="hint">Use the total shown on the meter, not units used since last reading.</span><output id="delta" aria-live="polite"></output></div><div id="resetWrap" class="field"' +
     (isInitial ? ' style="display:none"' : "") +
     '><label class="checkrow"><input type="checkbox" id="rreset" ' +
     (draft.reset ? "checked" : "") +
@@ -734,14 +745,122 @@ function addView() {
         esc(draft.photo) +
         '" alt="Attached meter photo"><button type="button" class="textbtn" data-action="removephoto">Remove photo</button>'
       : "") +
-    '</section><button type="submit" class="primary full">' +
-    (draft.id ? "Save changes" : "Save Reading") +
+    '</section><button type="submit" class="primary full accent">' +
+    (draft.id ? "Save changes" : `Save reading for ${esc(m.name)}`) +
     "</button>" +
     (draft.id
       ? '<button type="button" class="secondary full" data-action="cancel-edit">Cancel edit</button>'
       : "") +
     "</form></div>"
   );
+}
+function summaryButton(m, start = "") {
+  return `<button class="textbtn" data-action="summary" data-id="${esc(m.id)}"
+    data-date="${start}">Cycle summary &amp; print</button>`;
+}
+function summaryView() {
+  const { m, closed } = summary;
+  const cycle = closed || active(m);
+  const x = closed ? null : E.calculate(s, m, cycle);
+  const end = closed ? closed.end : x.last?.date;
+  const units = closed ? closed.consumed : x.consumed;
+  const avg = closed ? units / E.days(cycle.start, end) : x.avg;
+  const tariff = s.settings.tariff;
+  const bill = E.billBreakdown(units, tariff);
+  const money = (v) => esc(fmtMoney(v, tariff));
+  const reading = (v) => v == null ? "Unavailable" : fmt(v, 5) + " kWh";
+  return `<article class="card stack summary tint panel" ${tone(m)}>
+    <div><p class="small">MeterWise · ${closed ? "Closed cycle" : "Active cycle to date"}</p>
+      ${identity(m)}
+      <p>${dt(cycle.start)} – ${dt(end)}</p></div>
+    <div class="metrics">
+      ${metric("Units consumed", reading(units))}
+      ${metric("Daily average", avg == null ? "—" : fmt(avg) + " kWh/day")}
+      ${metric(x?.estimated ? "Estimated opening" : "Opening reading", reading(closed ? closed.openingValue : x.o?.value))}
+      ${metric(closed ? "Closing reading" : "Latest reading", reading(closed ? closed.closingValue : x.last?.value))}
+    </div>
+    ${bill ? `<h3>Estimated bill · current tariff</h3>
+      <table><thead><tr><th>Slab (kWh)</th><th>Units</th><th>Rate</th><th>Amount</th></tr></thead>
+      <tbody>${bill.rows.map((row) => `<tr>
+        <td>${fmt(row.from)}${row.upTo == null ? "+" : "–" + fmt(row.upTo)}</td>
+        <td>${fmt(row.units, 5)}</td><td>${esc(tariff.currency)}${fmt(row.rate, 5)}</td>
+        <td>${money(row.amount)}</td></tr>`).join("")}
+        <tr><td colspan="3">Fixed charge</td><td>${money(bill.fixed)}</td></tr>
+      </tbody><tfoot><tr><th colspan="3">${bill.unpriced ? "Subtotal" : "Total"}</th>
+        <th>${money(bill.total)}</th></tr></tfoot></table>
+      ${bill.unpriced ? `<p>${fmt(bill.unpriced)} kWh exceed the configured slabs and are excluded.</p>` : ""}`
+      : `<p class="small">${tariff.enabled ? "Insufficient readings for a bill estimate." : "Enable tariff estimates in Settings to include a bill breakdown."}</p>`}
+    <div class="stack summary-actions">
+      <button class="primary" data-action="print">Print / Save as PDF</button>
+      <button class="secondary" data-action="go" data-id="history">Back to history</button>
+    </div></article>`;
+}
+
+function compareCycles(groups) {
+  const rows = groups.flatMap(({ m, c }) => {
+    const x = E.calculate(s, m, c);
+    const cycles = [...m.closedCycles].sort((a, b) => a.start.localeCompare(b.start));
+    cycles.push({ ...c, consumed: x.consumed, active: true, estimated: x.estimated });
+    return cycles.map((cycle, i) => ({ m, cycle, previous: cycles[i - 1] }));
+  }).filter(({ cycle }) => cycle.consumed !== null)
+    .sort((a, b) => b.cycle.start.localeCompare(a.cycle.start));
+  if (rows.length < 2) return "";
+  const max = Math.max(...rows.map(({ cycle }) => Math.max(cycle.target, cycle.consumed)));
+  const months = byMonth(rows, (row) => row.cycle.start);
+  return `<section class="card comparison">
+    <h3>Monthly comparison</h3>
+    <p class="small">Usage by cycle start · Select a bar for details</p>
+    ${[...months].map(([month, items], i) => `<details ${i < 2 ? "open" : ""}>
+      <summary>${monthTitle(month)}</summary>
+      <div class="bars">${items.map(({ m, cycle, previous }) => {
+        const diff = previous ? cycle.consumed - previous.consumed : null;
+        return `<details class="bar tint" ${tone(m)}>
+          <summary><span class="row between">${identity(m)}
+            <b>${cycle.estimated ? "≈ " : ""}${fmt(cycle.consumed)} kWh</b></span>
+            <span class="progress"><i style="width:${100 * cycle.consumed / max}%"></i></span>
+          </summary>
+          <p class="small">${dt(cycle.start)} – ${dt(cycle.end)} · ${cycle.active ? "Active" : "Closed"} · Target ${fmt(cycle.target)} kWh</p>
+          <p class="small">${previous ? `${diff > 0 ? "+" : ""}${fmt(diff)} kWh vs previous cycle (${fmt(previous.consumed)} kWh)` : "First recorded cycle"}</p>
+        </details>`;
+      }).join("")}</div>
+    </details>`).join("")}
+  </section>`;
+}
+function byMonth(items, dateOf) {
+  const months = new Map();
+  for (const item of items) {
+    const key = dateOf(item).slice(0, 7);
+    if (!months.has(key)) months.set(key, []);
+    months.get(key).push(item);
+  }
+  return months;
+}
+function monthTitle(month) {
+  return new Date(month + "-01T00:00Z").toLocaleDateString("en-IN", {
+    month: "long", year: "numeric", timeZone: "UTC",
+  });
+}
+function monthReadings(m, intervals, entry) {
+  const months = byMonth(intervals.reverse(), ({ r }) => r.date);
+  return [...months].map(([key, items], i) => {
+    const start = new Date(key + "-01T00:00Z");
+    const count = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate();
+    const days = new Set(items.map(({ r }) => r.date));
+    return `<details class="month" ${i ? "" : "open"}>
+      <summary>${monthTitle(key)} · ${items.length} ${items.length === 1 ? "reading" : "readings"}</summary>
+      <div class="calendar">
+        ${"SMTWTFS".split("").map((d) => `<small>${d}</small>`).join("")}
+        ${Array.from({ length: count }, (_, j) => {
+          const date = key + "-" + String(j + 1).padStart(2, "0");
+          const offset = j ? "" : `style="grid-column:${start.getUTCDay() + 1}"`;
+          return days.has(date)
+            ? `<button ${offset} data-action="jump" data-id="${m.id}" data-date="${date}" aria-label="Reading on ${dt(date)}">${j + 1}</button>`
+            : `<span ${offset}>${j + 1}</span>`;
+        }).join("")}
+      </div>
+      ${items.map(entry).join("")}
+    </details>`;
+  }).join("");
 }
 function historyView() {
   const ms = hf === "both" ? s.meters : s.meters.filter((m) => m.id === hf),
@@ -751,68 +870,21 @@ function historyView() {
         (m.closedCycles || []).map((cc) => ({ m, cc })),
       )
       .sort((a, b) => b.cc.end.localeCompare(a.cc.end)),
-    groups = ms.map((m) => ({ m, c: active(m) })),
-    cycleBars = [
-      ...closedSummaries.map(({ m, cc }) => ({
-        name: m.name,
-        start: cc.start,
-        consumed: cc.consumed,
-        target: cc.target,
-        status: cc.consumed > cc.target ? "Limit Exceeded" : "Safe",
-      })),
-      ...groups
-        .map(({ m, c }) => {
-          const x = E.calculate(s, m, c);
-          return {
-            name: m.name,
-            start: c.start,
-            consumed: x.consumed,
-            target: c.target,
-            status: x.status,
-          };
-        })
-        .filter((v) => v.consumed !== null),
-    ]
-      .sort((a, b) => a.start.localeCompare(b.start))
-      .slice(-8),
-    maxCycle = Math.max(
-      1,
-      ...cycleBars.map((v) => Math.max(v.consumed, v.target)),
-    );
+    groups = ms.map((m) => ({ m, c: active(m) }));
   return (
     '<div class="stack"><div class="sectionhead"><div><h2>Reading history</h2><p>Active cycle readings & closed cycle totals.</p></div><button class="secondary" data-action="csv">CSV</button></div>' +
     seg(hf, "histfilter", true) +
-    (cycleBars.length > 1
-      ? '<section class="card"><h3>Cycle comparison</h3><p class="small">Usage vs. target across cycles</p><div class="trend">' +
-        cycleBars
-          .map(
-            (v) =>
-              '<div class="trendrow"><span>' +
-              (ms.length > 1 ? esc(v.name.slice(0, 5)) + " · " : "") +
-              dt(v.start).replace(/ \d{4}$/, "") +
-              '</span><i class="' +
-              statClass(v.status) +
-              '" style="width:' +
-              Math.max(2, (v.consumed / maxCycle) * 100) +
-              '%"></i><b>' +
-              fmt(v.consumed, 0) +
-              " / " +
-              fmt(v.target, 0) +
-              "</b></div>",
-          )
-          .join("") +
-        "</div></section>"
-      : "") +
+    compareCycles(groups) +
     (closedSummaries.length
       ? '<section class="card"><h3>Closed cycles</h3><p class="small">Only final totals and last readings are kept after closing</p>' +
-        closedSummaries
-          .map(({ m, cc }) => {
+        [...byMonth(closedSummaries, ({ cc }) => cc.end)]
+          .map(([key, entries], i) => `<details class="month" ${i ? "" : "open"}>
+            <summary>Closed in ${monthTitle(key)}</summary>${entries.map(({ m, cc }) => {
             const bill = tariff?.enabled
               ? E.estimateBill(cc.consumed, tariff)
               : null;
             return (
-              '<div class="history-entry"><div class="row between"><div><div class="small">' +
-              (ms.length > 1 ? esc(m.name) + " · " : "") +
+              `<div class="history-entry tint" ${tone(m)}>${identity(m)}<div class="row between"><div><div class="small">` +
               dt(cc.start) +
               " – " +
               dt(cc.end) +
@@ -825,10 +897,10 @@ function historyView() {
               '</div><div class="small">Final reading: ' +
               fmt(cc.closingValue, 5) +
               " kWh" +
-              (bill !== null ? " · Est. bill: " + fmtMoney(bill, tariff) : "") +
-              "</div></div>"
+              (bill !== null ? " · Est. bill: " + esc(fmtMoney(bill, tariff)) : "") +
+              "</div>" + summaryButton(m, cc.start) + "</div>"
             );
-          })
+          }).join("")}</details>`)
           .join("") +
         "</section>"
       : "") +
@@ -855,15 +927,8 @@ function historyView() {
           max = Math.max(1, ...bars.map((v) => v.units)),
           estBill = tariff?.enabled ? E.estimateBill(x.consumed, tariff) : null;
         return (
-          '<section class="card"><div class="row between meter-top"><div><h2>' +
-          esc(m.name) +
-          '</h2><p class="small">' +
-          dt(c.start) +
-          " – " +
-          dt(c.end) +
-          "</p></div>" +
-          pill(x.status) +
-          '</div><div class="rule"></div><div class="metrics">' +
+          `<section class="card meter-history panel tint" ${tone(m)}><div class="row between">${identity(m)}${pill(x.status)}</div>
+          <p class="small">${dt(c.start)} – ${dt(c.end)}</p><div class="rule"></div><div class="metrics">` +
           metric(
             x.estimated ? "Estimated usage" : "Recorded usage",
             fmt(x.consumed) + " / " + fmt(c.target) + " kWh",
@@ -894,27 +959,24 @@ function historyView() {
                 .join("") +
               "</div>"
             : "") +
+          summaryButton(m) +
           '<div class="rule"></div><h3>Readings</h3>' +
           (!intervals.length
             ? '<div class="empty">No actual readings in this cycle.</div>'
             : "") +
-          intervals
-            .reverse()
-            .map(
+          monthReadings(m, intervals,
               ({ r, p, isReset, units, rate }) =>
-                '<div class="history-entry"><div class="row between"><div><div class="small">' +
+                `<div class="history-entry" tabindex="-1" id="entry-${m.id}-${r.date}"><div class="row between"><div><div class="small">` +
                 dt(r.date) +
                 (r.date === c.start ? " · Opening" : "") +
                 (isReset ? ' · <span class="badge-reset">Meter reset</span>' : "") +
                 '</div><div class="value">' +
                 fmt(r.value, 5) +
                 " kWh</div></div>" +
-                (r.photo
+                (photoIds.has(r.id)
                   ? '<button class="iconbtn" style="width:50px;height:50px;padding:0;border:none" data-action="viewphoto" data-id="' +
                     esc(r.id) +
-                    '"><img class="thumb" src="' +
-                    esc(r.photo) +
-                    '" alt="View meter photo"></button>'
+                    '"><img class="thumb" alt="View meter photo"></button>'
                   : "") +
                 '</div><div class="small">' +
                 (isReset
@@ -941,8 +1003,7 @@ function historyView() {
                     esc(r.id) +
                     '">Delete</button>') +
                 "</div></div>",
-            )
-            .join("") +
+            ) +
           "</section>"
         );
       })
@@ -966,10 +1027,7 @@ function settingsView() {
         let c = active(m),
           future = m.plans.filter((p) => p.start > today()).at(-1);
         return (
-          '<section class="card"><div class="row between"><h2>' +
-          esc(m.name) +
-          (m.archived ? ' <span class="small">(Archived)</span>' : "") +
-          '</h2>' +
+          `<section class="card panel tint" ${tone(m)}><div class="row between"><div id="preview-${m.id}">${identity(m)}</div>` +
           (m.archived || amCount > 1
             ? '<button type="button" class="textbtn" data-action="toggle-archive" data-id="' +
               esc(m.id) +
@@ -977,7 +1035,8 @@ function settingsView() {
               (m.archived ? "Restore" : "Archive") +
               "</button>"
             : '<span class="small">Meter settings</span>') +
-          '</div><div class="rule"></div><div class="split field"><div><label for="name-' +
+          '</div><div class="rule"></div>' + appearance(m) +
+          '<div class="split field"><div><label for="name-' +
           esc(m.id) +
           '">Meter name</label><input required maxlength="60" id="name-' +
           esc(m.id) +
@@ -1062,7 +1121,7 @@ function settingsView() {
     (s.settings.theme === "dark" ? "selected" : "") +
     '>Dark</option></select></div></section><button type="submit" class="primary full">Save settings</button></form><section class="card stack"><h2>Data & backup</h2><p class="small">Data is stored locally on this device (~' +
     fmt(approxKB, 0) +
-    " KB used). It does not sync automatically with other devices.</p><p class=\"small\">Last backup: " +
+    " KB excluding photos). It does not sync automatically with other devices.</p><p class=\"small\">Last backup: " +
     dt(s.settings.lastBackup) +
     '</p><button class="secondary full" data-action="export">Export JSON backup</button><button class="secondary full" data-action="export-lite">Export JSON (without photos)</button><button class="secondary full" data-action="import">Import JSON backup</button><button class="secondary full" data-action="csv">Export CSV history</button><button class="danger full" data-action="reset">Reset all data</button></section>' +
     installCard() +
@@ -1075,7 +1134,6 @@ function captureDraft() {
     draft.date = $("rdate").value;
     draft.note = $("rnote")?.value ?? "";
     draft.reset = !!$("rreset")?.checked;
-    if (!draft.id) draft.meter = $("meter").value;
   }
 }
 function updateAddFormContext() {
@@ -1096,6 +1154,16 @@ function updateAddFormContext() {
     const isInitial = !!(draft.id && draft.date === m.plans[0].start);
     rw.style.display = isInitial ? "none" : "";
   }
+  updateDelta();
+}
+function updateDelta() {
+  captureDraft();
+  const prev = E.readings(s, meter(draft.meter))
+    .filter((r) => r.id !== draft.id && r.date < draft.date).at(-1);
+  const units = Number(draft.value) - prev?.value;
+  $("delta").textContent = !prev || !draft.value || draft.reset ? ""
+    : units < 0 ? "Below the previous reading. Check the value or confirm a reset."
+    : `+${fmt(units, 5)} kWh · ${fmt(units / E.days(prev.date, draft.date))} kWh/day`;
 }
 async function compress(file) {
   if (!file.type.startsWith("image/")) throw Error("Select an image file.");
@@ -1129,17 +1197,74 @@ function download(data, type, name) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(u), 3000);
 }
+function exportReminder(m, weekly) {
+  const cycle = active(m);
+  let start = cycle.end;
+  // Take the earlier of the renewal day and the month's last day.
+  let rule = "FREQ=MONTHLY;BYMONTHDAY=" + cycle.day + ",-1;BYSETPOS=1";
+  if (weekly) {
+    const date = new Date(today() + "T00:00:00Z");
+    date.setUTCDate(date.getUTCDate() + 7);
+    start = date.toISOString().slice(0, 10);
+    rule = "FREQ=WEEKLY";
+  } else if (start < today()) {
+    start = E.month(today(), 0, cycle.day);
+    if (start < today()) start = E.month(today(), 1, cycle.day);
+  }
+  const label = weekly ? "Record meter reading" : "Billing cycle renewal";
+  const name = m.name.replace(/[\\;,]/g, "\\$&").replace(/\r\n?|\n/g, "\\n");
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z";
+  const lines = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//MeterWise//Reminders//EN",
+    "BEGIN:VEVENT", "UID:" + crypto.randomUUID() + "@meterwise.local",
+    "DTSTAMP:" + stamp, "DTSTART;VALUE=DATE:" + start.replaceAll("-", ""),
+    "RRULE:" + rule, "SUMMARY:" + label + " - " + name, "TRANSP:TRANSPARENT",
+    "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:PT9H", "DESCRIPTION:" + label,
+    "END:VALARM", "END:VEVENT", "END:VCALENDAR",
+  ];
+  // Fold at 75 octets without splitting a UTF-8 character.
+  const encoder = new TextEncoder();
+  const data = lines.map((line) => {
+    let result = "", bytes = 0;
+    for (const ch of line) {
+      const size = encoder.encode(ch).length;
+      if (bytes + size > 75) {
+        result += "\r\n ";
+        bytes = 1;
+      }
+      result += ch;
+      bytes += size;
+    }
+    return result;
+  }).join("\r\n") + "\r\n";
+  download(data, "text/calendar;charset=utf-8", "MeterWise-" + m.id +
+    (weekly ? "-weekly.ics" : "-cycle.ics"));
+}
+
 async function exportData(includePhotos = true) {
-  let next = structuredClone(s);
+  const snapshot = revision;
+  const next = structuredClone(s);
   next.settings.lastBackup = today();
-  const payload = includePhotos
-    ? next
-    : {
-        ...next,
-        readings: next.readings.map((r) => ({ ...r, photo: null })),
-      };
+  const readings = next.readings.map((r) => ({ ...r, photo: null }));
+  if (includePhotos && photoIds.size) {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction("photos");
+      const photos = tx.objectStore("photos");
+      for (const r of readings) {
+        if (!photoIds.has(r.id)) continue;
+        const req = photos.get(r.id);
+        req.onsuccess = () => {
+          if (!req.result) tx.abort();
+          else r.photo = req.result;
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error || Error("Photo unavailable. Reload and try again."));
+    });
+  }
+  if (snapshot !== revision) throw Error("Data changed. Please export again.");
   download(
-    JSON.stringify(payload, null, 2),
+    JSON.stringify({ ...next, readings }, null, 2),
     "application/json",
     "MeterWise-backup-" +
       (includePhotos ? "" : "lite-") +
@@ -1192,7 +1317,7 @@ function csvExport() {
         rate,
         r.reset ? "Yes" : "No",
         note,
-        r.photo ? "Yes" : "No",
+        photoIds.has(r.id) ? "Yes" : "No",
       ]);
     });
   }
@@ -1229,12 +1354,11 @@ function importData() {
         ))
       )
         return;
-      await commit(next);
+      await commit(next, { replace: true });
       page = "dashboard";
       draft = null;
       setupDraft = null;
       selected = hf = "both";
-      hc = "active";
       render();
       toast("Backup restored.");
     } catch (e) {
@@ -1346,8 +1470,31 @@ function readSlabsFromDom() {
     return { upTo: up === "" ? null : Number(up), rate };
   });
 }
-async function action(a, id, date) {
-  if (a === "go") {
+async function action(a, id, date, button) {
+  if (a === "details") {
+    const content = $(button.getAttribute("aria-controls"));
+    content.hidden = !content.hidden;
+    button.setAttribute("aria-expanded", String(!content.hidden));
+  } else if (a === "jump") {
+    const entry = $("entry-" + id + "-" + date);
+    entry.focus({ preventScroll: true });
+    entry.scrollIntoView({ block: "center" });
+  } else if (a === "pick") {
+    if (draft.id || draft.meter === id) return;
+    captureDraft();
+    draft.meter = id;
+    if (draft.date < meter(id).plans[0].start) draft.date = meter(id).plans[0].start;
+    render();
+    document.querySelector('.picker [aria-pressed="true"]').focus();
+  } else if (a === "cycle-ics" || a === "weekly-ics") {
+    exportReminder(meter(id), a === "weekly-ics");
+  } else if (a === "summary") {
+    const m = meter(id);
+    summary = { m, closed: m.closedCycles.find((cc) => cc.start === date) };
+    navTo("summary");
+  } else if (a === "print") {
+    window.print();
+  } else if (a === "go") {
     if (page === "add") captureDraft();
     navTo(id);
   } else if (a === "select") {
@@ -1355,7 +1502,6 @@ async function action(a, id, date) {
     render();
   } else if (a === "histfilter") {
     hf = id;
-    hc = "active";
     render();
   } else if (a === "setup-add") {
     captureSetupDraft();
@@ -1389,7 +1535,7 @@ async function action(a, id, date) {
     openCloseCycleDialog(id);
   } else if (a === "edit") {
     const r = s.readings.find((r) => r.id === id);
-    draft = { note: "", reset: false, ...r };
+    draft = { ...r, photo: await readPhoto(id) };
     navTo("add");
   } else if (a === "cancel-edit") {
     draft = null;
@@ -1417,7 +1563,7 @@ async function action(a, id, date) {
       '<h2 id="dialogTitle">Meter photo</h2><p class="small" style="margin-bottom:10px">' +
       dt(r.date) +
       '</p><img class="photo" alt="Meter photo" src="' +
-      esc(r.photo) +
+      esc(await readPhoto(id)) +
       '"><button class="secondary full" id="closePhoto" style="margin-top:12px">Close</button>';
     d.onclose = null;
     $("closePhoto").onclick = () => d.close();
@@ -1472,7 +1618,6 @@ async function action(a, id, date) {
       draft = null;
       setupDraft = null;
       selected = hf = "both";
-      hc = "active";
       render();
       toast("All local data reset.");
     }
@@ -1501,7 +1646,35 @@ async function action(a, id, date) {
     swWaiting.postMessage({ type: "SKIP_WAITING" });
   }
 }
+const thumbnails = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting) continue;
+    thumbnails.unobserve(target);
+    readPhoto(target.parentElement.dataset.id)
+      .then((photo) => { if (target.isConnected && photo) target.src = photo; })
+      .catch(error);
+  }
+});
 function bind() {
+  if ($("meterJump")) {
+    $("meterJump").onchange = (event) => {
+      const target = [...document.querySelectorAll(".seg button")]
+        .find((button) => button.dataset.id === event.target.value);
+      target?.click();
+    };
+  }
+  const picked = document.querySelector('.picker [aria-pressed="true"]');
+  if (picked) {
+    const picker = picked.parentElement;
+    picker.scrollTop = picked.offsetTop - picker.offsetTop - 4;
+  }
+  const activeTab = document.querySelector('.seg [aria-pressed="true"]');
+  if (activeTab) {
+    const tabs = activeTab.parentElement;
+    tabs.scrollLeft = activeTab.offsetLeft - (tabs.clientWidth - activeTab.offsetWidth) / 2;
+  }
+  thumbnails.disconnect();
+  document.querySelectorAll(".thumb").forEach((img) => thumbnails.observe(img));
   const setup = $("setupForm");
   if (setup)
     setup.onsubmit = async (e) => {
@@ -1557,10 +1730,9 @@ function bind() {
     };
   const rf = $("readingForm");
   if (rf) {
-    $("meter").onchange = () => {
-      captureDraft();
-      updateAddFormContext();
-    };
+    $("rvalue").oninput = updateDelta;
+    $("rreset").onchange = updateDelta;
+    updateDelta();
     $("rdate").onchange = () => {
       captureDraft();
       updateAddFormContext();
@@ -1605,7 +1777,7 @@ function bind() {
         next.readings = next.readings.filter((x) => x.id !== r.id);
         next.readings.push(r);
         next.settings.lastMeter = r.meter;
-        await commit(next);
+        await commit(next, { editedId: r.id });
         const wasEdit = !!draft.id;
         draft = null;
         navTo(wasEdit ? "history" : "dashboard");
@@ -1620,12 +1792,23 @@ function bind() {
       }
     };
   }
-  if ($("cycleFilter"))
-    $("cycleFilter").onchange = (e) => {
-      hc = e.target.value;
-      render();
-    };
   const sf = $("settingsForm");
+  if (sf) {
+    for (const m of s.meters) {
+      const preview = $("preview-" + m.id);
+      const update = () => {
+        const item = { ...m, color: Number($("color-" + m.id).value),
+          icon: $("icon-" + m.id).value, name: $("name-" + m.id).value.trim() || m.name,
+          floor: $("floor-" + m.id).value.trim() };
+        preview.innerHTML = identity(item);
+        const panel = preview.closest(".panel");
+        panel.style.setProperty("--h", palette[item.color][1]);
+        panel.style.setProperty("--sat", item.color === 7 ? "22%" : "66%");
+      };
+      for (const field of ["color-", "icon-", "name-", "floor-"])
+        $(field + m.id).oninput = update;
+    }
+  }
   if (sf)
     sf.onsubmit = async (e) => {
       e.preventDefault();
@@ -1643,6 +1826,8 @@ function bind() {
             throw Error("Enter a valid name and target.");
           m.name = name;
           m.floor = fl;
+          m.icon = $("icon-" + m.id).value;
+          m.color = Number($("color-" + m.id).value);
           if (target !== c.target) {
             m.plans = m.plans.filter((p) => p.start !== c.start);
             m.plans.push({ start: c.start, day: c.day, target });
@@ -1676,9 +1861,28 @@ function bind() {
       }
     };
 }
+let swipeStart;
+document.addEventListener("touchstart", (event) => {
+  swipeStart = event.touches.length === 1 && event.target.closest(".meter-grid, .meter-history") &&
+    !event.target.closest("button, input, select, summary, a") ? event.touches[0] : null;
+}, { passive: true });
+document.addEventListener("touchend", (event) => {
+  if (!swipeStart) return;
+  const dx = event.changedTouches[0].clientX - swipeStart.clientX;
+  const dy = event.changedTouches[0].clientY - swipeStart.clientY;
+  swipeStart = null;
+  if (Math.abs(dx) < 65 || Math.abs(dx) < 2 * Math.abs(dy)) return;
+  const buttons = [...document.querySelectorAll(".seg button")];
+  const current = buttons.findIndex((b) => b.getAttribute("aria-pressed") === "true");
+  const next = buttons[current + (dx < 0 ? 1 : -1)];
+  if (next) {
+    next.click();
+    scrollTo(0, 0);
+  }
+}, { passive: true });
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-action]");
-  if (b) action(b.dataset.action, b.dataset.id, b.dataset.date).catch(error);
+  if (b) action(b.dataset.action, b.dataset.id, b.dataset.date, b).catch(error);
 });
 window.addEventListener("beforeinstallprompt", (e) => {
   e.preventDefault();
@@ -1725,7 +1929,8 @@ if ("serviceWorker" in navigator) {
 (async () => {
   try {
     db = await openDB();
-    s = await readDB();
+    s = await readDB("app", "state");
+    photoIds = new Set(await readDB("photos"));
     if (s) s = E.validateBackup(s);
     applyTheme(s?.settings?.theme || "auto");
     render();

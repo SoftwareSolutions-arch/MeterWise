@@ -4,7 +4,12 @@
   "private": true,
   "scripts": {
     "dev": "npx --yes http-server . -p 5173 -c-1",
+    "test:e2e": "playwright test",
     "start": "npm run dev",
     "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "http-server": "^14.1.1"
   }
 }

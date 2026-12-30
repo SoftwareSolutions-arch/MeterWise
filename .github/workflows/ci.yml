@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
     branches: [main]
 
@@ -21,3 +20,7 @@ jobs:
           node --check sw.js
       - name: Run unit tests
         run: npm test
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium --only-shell
+      - name: Run browser tests
+        run: npm run test:e2e

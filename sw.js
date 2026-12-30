@@ -1,5 +1,5 @@
 // Reconstructed local service worker; not the original Sites file.
-const CACHE = "meterwise-local-v2";
+const CACHE = "meterwise-local-v5";
 const FILES = [
   "./",
   "./index.html",

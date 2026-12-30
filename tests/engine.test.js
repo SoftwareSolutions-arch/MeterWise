@@ -2,6 +2,20 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const MW = require("../engine.js");
 
+test("bill breakdown applies progressive rates and reports uncovered units", () => {
+  const tariff = {
+    enabled: true, fixedCharge: 10,
+    slabs: [{ upTo: 100, rate: 2 }, { upTo: 200, rate: 3 }],
+  };
+  const bill = MW.billBreakdown(125.5, tariff);
+  assert.deepEqual(bill.rows.map((r) => [r.units, r.amount]), [[100, 200], [25.5, 76.5]]);
+  assert.equal(bill.total, 286.5);
+  assert.equal(bill.total, MW.estimateBill(125.5, tariff));
+  assert.equal(MW.billBreakdown(0, tariff).total, 10);
+  assert.equal(MW.billBreakdown(220, tariff).unpriced, 20);
+  assert.equal(MW.billBreakdown(null, tariff), null);
+});
+
 function makeState(overrides = {}) {
   return {
     version: 1,

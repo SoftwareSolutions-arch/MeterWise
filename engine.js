@@ -113,7 +113,7 @@
     total += Math.max(0, terminal.value - segStart);
     return rounded(total);
   }
-  function estimateBill(kwh, tariff) {
+  function billBreakdown(kwh, tariff) {
     if (
       !tariff ||
       !tariff.enabled ||
@@ -126,6 +126,7 @@
     const slabs = [...(tariff.slabs || [])].sort(
       (a, b) => (a.upTo ?? Infinity) - (b.upTo ?? Infinity),
     );
+    const rows = [];
     let rem = kwh,
       prevUpTo = 0,
       energy = 0;
@@ -135,12 +136,17 @@
           ? Infinity
           : Math.max(0, slab.upTo - prevUpTo);
       const units = Math.min(rem, cap);
+      rows.push({ from: prevUpTo, ...slab, units, amount: rounded(units * slab.rate) });
       energy += units * slab.rate;
       rem -= units;
       if (slab.upTo !== null && slab.upTo !== undefined) prevUpTo = slab.upTo;
       if (rem <= 0) break;
     }
-    return rounded(energy + (Number(tariff.fixedCharge) || 0));
+    const fixed = Number(tariff.fixedCharge) || 0;
+    return { rows, fixed, unpriced: rounded(rem), total: rounded(energy + fixed) };
+  }
+  function estimateBill(kwh, tariff) {
+    return billBreakdown(kwh, tariff)?.total ?? null;
   }
   function calculate(s, m, c, asOf = today()) {
     const rs = readings(s, m),
@@ -354,8 +360,12 @@
     const firstActive = s.meters.find((m) => !m.archived)?.id || s.meters[0].id;
     return {
       version: 1,
-      meters: s.meters.map((m) => ({
+      meters: s.meters.map((m, index) => ({
         id: m.id,
+        color: Number.isInteger(m.color) && m.color >= 0 && m.color < 20
+          ? m.color : index,
+        icon: ["initials", "home", "building", "bolt", "shop", "sun"].includes(m.icon)
+          ? m.icon : "initials",
         name: m.name.trim(),
         floor:
           typeof m.floor === "string"
@@ -385,7 +395,7 @@
                 target: cc.target,
                 consumed: cc.consumed,
                 openingValue:
-                  typeof cc.openingValue === "number" ? cc.openingValue : 0,
+                  typeof cc.openingValue === "number" ? cc.openingValue : null,
                 closingValue: cc.closingValue,
               }))
           : [],
@@ -506,6 +516,7 @@
     boundary,
     consumedBetween,
     estimateBill,
+    billBreakdown,
     calculate,
     closeCycle,
     validateReading,

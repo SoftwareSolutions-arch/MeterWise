@@ -12,6 +12,20 @@ Alternatively run `python -m http.server 5173` if Python is installed. Do not op
 
 IndexedDB is origin-specific. Export a JSON backup from the existing hosted app and import it into the local app if you want to transfer readings. HAR does not contain your IndexedDB database. Keep the original site and backup until local validation is complete.
 
+## Working with multiple meters
+
+Choose a meter color and icon in Settings, then save. Each meter also displays its number and floor. Swipe left or right on a dashboard or history card to change the filter. Select **Details** for forecasts, reminders and cycle closing. The central **Add Reading** button uses the selected meter for a new draft. Check the meter name before saving.
+
+In History, expand a monthly comparison bar to see its target and change from the previous cycle. Select a highlighted calendar date to jump to that reading. Closed cycles retain totals and boundary readings only.
+
+## Reports and reminders
+
+Open History and select **Cycle summary & print** for an active or closed cycle. Choose **Print / Save as PDF** and select a destination in the browser. Active summaries run through the latest reading. Enable estimates in Settings to include charges at the current tariff, including for closed cycles.
+
+Each meter’s **Details** section offers monthly renewal and weekly reading calendar downloads. Import the .ics file into your calendar. Weekly reminders begin in seven days. Monthly reminders use the last day of shorter months when necessary. The calendar controls notifications. Schedule changes in MeterWise do not update imported events.
+
+The database upgrade moves existing photos into a separate IndexedDB store automatically. Full JSON backups still contain photos. Closing a cycle removes intermediate readings and their photos, so export a full backup first if you need them.
+
 ## Validation
 
-JavaScript syntax checked separately. Browser functionality and offline installation have not been end-to-end tested. Test setup, readings, reports, backup and offline reload before relying on this copy.
+Run `npm ci`, then `npm test`. Install Chromium with `npx playwright install chromium --only-shell` and run `npm run test:e2e`. Playwright starts a local server and blocks service workers to isolate browser tests from cache updates. Offline installation requires separate testing.
