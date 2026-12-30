@@ -28,23 +28,33 @@
     s.readings
       .filter((r) => r.meter === m.id)
       .sort((a, b) => a.date.localeCompare(b.date));
-  const cycles = (m, until) => {
-    let out = [];
+  const nextRenewalDate = (start, day) => {
+    const [y, m] = start.split("-").map(Number);
+    const lastInStartMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const candidate = new Date(
+      Date.UTC(y, m - 1, Math.min(day, lastInStartMonth)),
+    )
+      .toISOString()
+      .slice(0, 10);
+    if (candidate > start) return candidate;
+    return month(start.slice(0, 8) + "01", 1, day);
+  };
+  const cycles = (m, until = today()) => {
     const plans = [...m.plans].sort((a, b) => a.start.localeCompare(b.start));
-    for (let i = 0; i < plans.length; i++) {
-      let p = plans[i],
-        next = plans[i + 1]?.start,
-        start = p.start,
-        n = 1;
-      while (start <= until && (!next || start < next) && n <= 2400) {
-        let end = month(p.start, n++, p.day);
-        if (next && next < end) end = next;
-        if (end <= start) throw Error("Invalid cycle boundary");
-        out.push({ start, end, target: p.target, day: p.day });
-        start = end;
-      }
-    }
-    return out;
+    const activePlan =
+      plans.filter((p) => p.start <= until).at(-1) || plans[0];
+    const nextPlan = plans.find((p) => p.start > activePlan.start);
+    let end = nextRenewalDate(activePlan.start, activePlan.day);
+    if (nextPlan && nextPlan.start < end) end = nextPlan.start;
+    if (end <= activePlan.start) throw Error("Invalid cycle boundary");
+    return [
+      {
+        start: activePlan.start,
+        end,
+        target: activePlan.target,
+        day: activePlan.day,
+      },
+    ];
   };
   const DEFAULT_TARIFF = () => ({
     enabled: false,
@@ -135,22 +145,14 @@
   function calculate(s, m, c, asOf = today()) {
     const rs = readings(s, m),
       o = boundary(rs, c.start),
-      closed = asOf >= c.end,
-      through = closed ? c.end : asOf,
-      exact = rs.filter((r) => r.date >= c.start && r.date <= through),
-      last = exact.at(-1),
-      end = closed ? boundary(rs, c.end) : null;
-    // For a closed cycle, only estimate an ending boundary when bracketed.
-    const terminal =
-      closed &&
-      end &&
-      (end.kind === "confirmed" || end.method?.startsWith("Interpolated"))
-        ? end
-        : last;
+      closed = false,
+      exact = rs.filter((r) => r.date >= c.start && r.date <= asOf),
+      last = exact.at(-1);
+    const terminal = last;
     const known = !!(o && terminal),
       consumed = known ? consumedBetween(rs, o, terminal) : null,
       elapsed = known ? days(c.start, terminal.date) : 0,
-      total = days(c.start, c.end),
+      total = Math.max(elapsed, days(c.start, c.end), 1),
       remaining = known ? rounded(c.target - consumed) : null,
       avg = elapsed > 0 ? consumed / elapsed : null,
       projected = avg !== null ? avg * total : null,
@@ -166,11 +168,7 @@
         previous && last && !last.reset
           ? (last.value - previous.value) / days(previous.date, last.date)
           : null;
-    const complete =
-      closed &&
-      !!end &&
-      (end.kind === "confirmed" || end.method?.startsWith("Interpolated"));
-    const forecast = closed ? (complete ? consumed : null) : projected;
+    const forecast = projected;
     let status =
       consumed !== null && consumed > c.target
         ? "Limit Exceeded"
@@ -195,10 +193,11 @@
       recommended,
       recent,
       status,
-      complete,
+      complete: false,
       closed,
       estimated: o?.kind === "estimated" || terminal?.kind === "estimated",
       daysLeft: Math.max(0, days(asOf, c.end)),
+      overdueDays: asOf > c.end ? days(c.end, asOf) : 0,
       stale: days(last?.date || rs.at(-1)?.date || c.start, asOf),
       latestGlobal: rs.filter((r) => r.date <= asOf).at(-1),
     };
@@ -368,6 +367,28 @@
           day: p.day,
           target: p.target,
         })),
+        closedCycles: Array.isArray(m.closedCycles)
+          ? m.closedCycles
+              .filter(
+                (cc) =>
+                  cc &&
+                  validDate(cc.start) &&
+                  validDate(cc.end) &&
+                  cc.end > cc.start &&
+                  typeof cc.target === "number" &&
+                  typeof cc.consumed === "number" &&
+                  typeof cc.closingValue === "number",
+              )
+              .map((cc) => ({
+                start: cc.start,
+                end: cc.end,
+                target: cc.target,
+                consumed: cc.consumed,
+                openingValue:
+                  typeof cc.openingValue === "number" ? cc.openingValue : 0,
+                closingValue: cc.closingValue,
+              }))
+          : [],
       })),
       readings: s.readings.map((r) => ({
         id: r.id,
@@ -391,6 +412,89 @@
       },
     };
   }
+  function closeCycle(
+    s,
+    meterId,
+    closeDate,
+    closingValue,
+    reset = false,
+    asOf = today(),
+  ) {
+    const next = JSON.parse(JSON.stringify(s));
+    const m = next.meters.find((x) => x.id === meterId);
+    if (!m) throw Error("Select a valid meter.");
+    if (!validDate(closeDate) || closeDate > asOf)
+      throw Error("Choose a closing date on or before today.");
+    if (
+      typeof closingValue !== "number" ||
+      !Number.isFinite(closingValue) ||
+      closingValue < 0
+    )
+      throw Error("Enter a valid non-negative closing reading.");
+    const c = cycles(m, closeDate)[0];
+    if (closeDate <= c.start)
+      throw Error("Closing date must be after the cycle start (" + c.start + ").");
+    const existingOnClose = next.readings.find(
+      (r) => r.meter === meterId && r.date === closeDate,
+    );
+    const rsBeforeClose = readings(next, m).filter((r) => r.date < closeDate);
+    const prev = rsBeforeClose.at(-1);
+    const afterClose = readings(next, m).find((r) => r.date > closeDate);
+    if (prev && !reset && closingValue < prev.value)
+      throw Error(
+        "Closing reading cannot be lower than " +
+          prev.value +
+          " kWh on " +
+          prev.date +
+          " unless marked as a meter reset.",
+      );
+    if (afterClose && !afterClose.reset && closingValue > afterClose.value)
+      throw Error(
+        "Closing reading cannot be higher than " +
+          afterClose.value +
+          " kWh on " +
+          afterClose.date +
+          ".",
+      );
+    const o = boundary(readings(next, m), c.start);
+    if (!o) throw Error("Opening reading is missing.");
+    const rsWithClose = [
+      ...rsBeforeClose,
+      { date: closeDate, value: closingValue, reset: !!reset },
+    ];
+    const consumed = consumedBetween(rsWithClose, o, {
+      date: closeDate,
+      value: closingValue,
+      reset: !!reset,
+    });
+    if (!Array.isArray(m.closedCycles)) m.closedCycles = [];
+    m.closedCycles.push({
+      start: c.start,
+      end: closeDate,
+      target: c.target,
+      consumed,
+      openingValue: o.value,
+      closingValue,
+    });
+    const futurePlans = m.plans.filter((p) => p.start > closeDate);
+    m.plans = [
+      { start: closeDate, day: c.day, target: c.target },
+      ...futurePlans,
+    ];
+    next.readings = next.readings.filter(
+      (r) => r.meter !== meterId || r.date > closeDate,
+    );
+    next.readings.push({
+      id: existingOnClose?.id || globalThis.crypto?.randomUUID?.() || "r_" + Date.now(),
+      meter: meterId,
+      date: closeDate,
+      value: closingValue,
+      photo: existingOnClose?.photo || null,
+      note: existingOnClose?.note || "",
+      reset: false,
+    });
+    return validateBackup(next);
+  }
   const api = {
     today,
     validDate,
@@ -403,6 +507,7 @@
     consumedBetween,
     estimateBill,
     calculate,
+    closeCycle,
     validateReading,
     validateTariff,
     validateBackup,

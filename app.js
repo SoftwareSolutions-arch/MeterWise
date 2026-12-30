@@ -354,7 +354,8 @@ function meterCard(m, x, c) {
     tariff = s.settings.tariff,
     fl = floor(m),
     estBill = tariff?.enabled ? E.estimateBill(x.consumed, tariff) : null,
-    projBill = tariff?.enabled ? E.estimateBill(x.projected, tariff) : null;
+    projBill = tariff?.enabled ? E.estimateBill(x.projected, tariff) : null,
+    lastClosed = m.closedCycles?.at(-1);
   return (
     '<article class="card"><div class="row between meter-top"><div><h2>' +
     esc(m.name) +
@@ -371,8 +372,10 @@ function meterCard(m, x, c) {
     fmt(x.consumed) +
     " <sub>/ " +
     fmt(c.target) +
-    ' kWh</sub></div></div><div style="text-align:right"><div class="metric-label">Days left</div><div class="metric">' +
-    x.daysLeft +
+    ' kWh</sub></div></div><div style="text-align:right"><div class="metric-label">' +
+    (x.overdueDays > 0 ? "Overdue" : "Days left") +
+    '</div><div class="metric">' +
+    (x.overdueDays > 0 ? x.overdueDays + "d" : x.daysLeft) +
     '</div></div></div><div class="progress" aria-label="Consumption progress"><i class="' +
     statClass(x.status) +
     '" style="width:' +
@@ -401,6 +404,22 @@ function meterCard(m, x, c) {
     " kWh · " +
     (x.o?.kind === "estimated" ? "Estimated" : x.o ? "Confirmed" : "Missing") +
     "</div>" +
+    (lastClosed
+      ? '<div class="small" style="margin-top:4px">Last closed: ' +
+        fmt(lastClosed.consumed) +
+        " / " +
+        fmt(lastClosed.target) +
+        " kWh · " +
+        dt(lastClosed.end) +
+        " (" +
+        fmt(lastClosed.closingValue) +
+        " kWh)</div>"
+      : "") +
+    (x.overdueDays > 0
+      ? '<div class="notice warn" style="margin-top:10px">Expected renewal (' +
+        dt(c.end) +
+        ") has passed. Cycle remains open until you mark it closed.</div>"
+      : "") +
     (x.o?.kind === "estimated"
       ? '<div class="notice warn" style="margin-top:10px">Opening reading is estimated: ' +
         esc(x.o.method) +
@@ -426,11 +445,13 @@ function meterCard(m, x, c) {
         dt(latest.date) +
         ". No usage is assumed after that date.</p>"
       : "") +
-    '<button class="secondary full" style="margin-top:12px" data-action="newreading" data-id="' +
+    '<div class="split" style="margin-top:12px"><button class="secondary" data-action="newreading" data-id="' +
     esc(m.id) +
     '">' +
     icons.add +
-    " Add reading</button></article>"
+    ' Add reading</button><button class="secondary" data-action="close-cycle" data-id="' +
+    esc(m.id) +
+    '">Close cycle</button></div></article>'
   );
 }
 function recs(arr) {
@@ -724,85 +745,98 @@ function addView() {
 }
 function historyView() {
   const ms = hf === "both" ? s.meters : s.meters.filter((m) => m.id === hf),
-    all = ms.flatMap((m) => E.cycles(m, today()).map((c) => ({ m, c }))),
-    choices = all.map(({ m, c }) => ({
-      id: m.id + "|" + c.start,
-      label: m.name + " · " + dt(c.start) + " – " + dt(c.end),
-    }));
-  if (hc !== "active" && hc !== "all" && !choices.some((c) => c.id === hc))
-    hc = "active";
-  const groups = all
-    .filter(
-      ({ m, c }) =>
-        hc === "all" ||
-        (hc === "active"
-          ? active(m).start === c.start
-          : hc === m.id + "|" + c.start),
-    )
-    .sort((a, b) => b.c.start.localeCompare(a.c.start));
-  const cycleBars = all
-    .slice()
-    .sort((a, b) => a.c.start.localeCompare(b.c.start))
-    .slice(-8)
-    .map(({ m, c }) => ({
-      m,
-      c,
-      x: E.calculate(s, m, c),
-    }))
-    .filter((v) => v.x.consumed !== null);
-  const maxCycle = Math.max(
-    1,
-    ...cycleBars.map((v) => Math.max(v.x.consumed, v.c.target)),
-  );
-  return (
-    '<div class="stack"><div class="sectionhead"><div><h2>Reading history</h2><p>Review readings and billing cycles.</p></div><button class="secondary" data-action="csv">CSV</button></div>' +
-    seg(hf, "histfilter", true) +
-    '<div><label for="cycleFilter">Billing cycle</label><select id="cycleFilter"><option value="active" ' +
-    (hc === "active" ? "selected" : "") +
-    '>Active cycles</option><option value="all" ' +
-    (hc === "all" ? "selected" : "") +
-    ">All cycles</option>" +
-    choices
-      .slice()
-      .reverse()
-      .map(
-        (v) =>
-          '<option value="' +
-          esc(v.id) +
-          '" ' +
-          (hc === v.id ? "selected" : "") +
-          ">" +
-          esc(v.label) +
-          "</option>",
+    tariff = s.settings.tariff,
+    closedSummaries = ms
+      .flatMap((m) =>
+        (m.closedCycles || []).map((cc) => ({ m, cc })),
       )
-      .join("") +
-    "</select></div>" +
+      .sort((a, b) => b.cc.end.localeCompare(a.cc.end)),
+    groups = ms.map((m) => ({ m, c: active(m) })),
+    cycleBars = [
+      ...closedSummaries.map(({ m, cc }) => ({
+        name: m.name,
+        start: cc.start,
+        consumed: cc.consumed,
+        target: cc.target,
+        status: cc.consumed > cc.target ? "Limit Exceeded" : "Safe",
+      })),
+      ...groups
+        .map(({ m, c }) => {
+          const x = E.calculate(s, m, c);
+          return {
+            name: m.name,
+            start: c.start,
+            consumed: x.consumed,
+            target: c.target,
+            status: x.status,
+          };
+        })
+        .filter((v) => v.consumed !== null),
+    ]
+      .sort((a, b) => a.start.localeCompare(b.start))
+      .slice(-8),
+    maxCycle = Math.max(
+      1,
+      ...cycleBars.map((v) => Math.max(v.consumed, v.target)),
+    );
+  return (
+    '<div class="stack"><div class="sectionhead"><div><h2>Reading history</h2><p>Active cycle readings & closed cycle totals.</p></div><button class="secondary" data-action="csv">CSV</button></div>' +
+    seg(hf, "histfilter", true) +
     (cycleBars.length > 1
-      ? '<section class="card"><h3>Cycle comparison</h3><p class="small">Usage vs. target across recent cycles</p><div class="trend">' +
+      ? '<section class="card"><h3>Cycle comparison</h3><p class="small">Usage vs. target across cycles</p><div class="trend">' +
         cycleBars
           .map(
             (v) =>
               '<div class="trendrow"><span>' +
-              (ms.length > 1 ? esc(v.m.name.slice(0, 5)) + " · " : "") +
-              dt(v.c.start).replace(/ \d{4}$/, "") +
+              (ms.length > 1 ? esc(v.name.slice(0, 5)) + " · " : "") +
+              dt(v.start).replace(/ \d{4}$/, "") +
               '</span><i class="' +
-              statClass(v.x.status) +
+              statClass(v.status) +
               '" style="width:' +
-              Math.max(2, (v.x.consumed / maxCycle) * 100) +
+              Math.max(2, (v.consumed / maxCycle) * 100) +
               '%"></i><b>' +
-              fmt(v.x.consumed, 0) +
+              fmt(v.consumed, 0) +
               " / " +
-              fmt(v.c.target, 0) +
+              fmt(v.target, 0) +
               "</b></div>",
           )
           .join("") +
         "</div></section>"
       : "") +
+    (closedSummaries.length
+      ? '<section class="card"><h3>Closed cycles</h3><p class="small">Only final totals and last readings are kept after closing</p>' +
+        closedSummaries
+          .map(({ m, cc }) => {
+            const bill = tariff?.enabled
+              ? E.estimateBill(cc.consumed, tariff)
+              : null;
+            return (
+              '<div class="history-entry"><div class="row between"><div><div class="small">' +
+              (ms.length > 1 ? esc(m.name) + " · " : "") +
+              dt(cc.start) +
+              " – " +
+              dt(cc.end) +
+              '</div><div class="value">' +
+              fmt(cc.consumed) +
+              " / " +
+              fmt(cc.target) +
+              " kWh</div></div>" +
+              pill(cc.consumed > cc.target ? "Limit Exceeded" : "Safe") +
+              '</div><div class="small">Final reading: ' +
+              fmt(cc.closingValue, 5) +
+              " kWh" +
+              (bill !== null ? " · Est. bill: " + fmtMoney(bill, tariff) : "") +
+              "</div></div>"
+            );
+          })
+          .join("") +
+        "</section>"
+      : "") +
     groups
       .map(({ m, c }) => {
         const x = E.calculate(s, m, c),
           rs = E.readings(s, m),
-          here = rs.filter((r) => r.date >= c.start && r.date < c.end),
+          here = rs.filter((r) => r.date >= c.start),
           intervals = here.map((r) => {
             const p = rs.filter((a) => a.date < r.date).at(-1);
             const isReset = !!r.reset;
@@ -819,7 +853,6 @@ function historyView() {
           }),
           bars = intervals.filter((v) => v.units !== null).slice(-10),
           max = Math.max(1, ...bars.map((v) => v.units)),
-          tariff = s.settings.tariff,
           estBill = tariff?.enabled ? E.estimateBill(x.consumed, tariff) : null;
         return (
           '<section class="card"><div class="row between meter-top"><div><h2>' +
@@ -829,11 +862,7 @@ function historyView() {
           " – " +
           dt(c.end) +
           "</p></div>" +
-          pill(
-            x.closed && !x.complete && x.status !== "Limit Exceeded"
-              ? "Incomplete cycle"
-              : x.status,
-          ) +
+          pill(x.status) +
           '</div><div class="rule"></div><div class="metrics">' +
           metric(
             x.estimated ? "Estimated usage" : "Recorded usage",
@@ -841,33 +870,14 @@ function historyView() {
           ) +
           metric(
             "Cycle",
-            x.closed
-              ? x.complete
-                ? "Closed"
-                : "Missing closing reading"
+            x.overdueDays > 0
+              ? "Overdue (" + x.overdueDays + "d)"
               : "Active",
           ) +
           (tariff?.enabled && estBill !== null
             ? metric("Estimated bill", fmtMoney(estBill, tariff))
             : "") +
           "</div>" +
-          (x.estimated
-            ? '<p class="small" style="margin-top:8px">Estimated boundary. Confirm the exact reading for a final measured total.</p>'
-            : "") +
-          (x.o?.kind === "estimated"
-            ? '<button class="textbtn" data-action="opening" data-id="' +
-              esc(m.id) +
-              '" data-date="' +
-              c.start +
-              '">Confirm opening</button>'
-            : "") +
-          (x.closed && !rs.some((r) => r.date === c.end)
-            ? '<button class="textbtn" data-action="opening" data-id="' +
-              esc(m.id) +
-              '" data-date="' +
-              c.end +
-              '">Confirm closing</button>'
-            : "") +
           (bars.length
             ? '<div class="rule"></div><h3>Recorded interval consumption</h3><p class="small">kWh between actual readings; not daily totals</p><div class="trend">' +
               bars
@@ -1280,6 +1290,54 @@ function openAddMeterDialog() {
   };
   d.showModal();
 }
+function openCloseCycleDialog(id) {
+  const m = meter(id);
+  if (!m) return;
+  const c = active(m);
+  const rs = E.readings(s, m);
+  const latest = rs.at(-1);
+  const defaultDate = today() > c.start ? today() : c.start;
+  const existingOnDefault = rs.find((r) => r.date === defaultDate);
+  const d = $("dialog");
+  d.setAttribute("aria-labelledby", "dialogTitle");
+  d.innerHTML =
+    '<h2 id="dialogTitle">Close billing cycle</h2><p class="small" style="margin-bottom:12px">' +
+    esc(m.name) +
+    " · Started " +
+    dt(c.start) +
+    '</p><form id="closeCycleForm" class="stack"><div class="field"><label for="cc-date">Closing date</label><input required type="date" id="cc-date" min="' +
+    c.start +
+    '" max="' +
+    today() +
+    '" value="' +
+    esc(defaultDate) +
+    '"></div><div class="field"><label for="cc-val">Closing cumulative reading (kWh)</label><input required type="number" min="0" step="any" inputmode="decimal" id="cc-val" value="' +
+    esc(existingOnDefault?.value ?? latest?.value ?? "") +
+    '" placeholder="e.g. 12580.4"></div><label class="checkrow"><input type="checkbox" id="cc-reset"><span>Meter was replaced or reset to 0</span></label><p class="small">Closing saves the cycle total and final reading for comparison, removes intermediate readings, and starts the next cycle from this date.</p><div class="row"><button type="button" class="secondary" id="cancelCloseCycle">Cancel</button><button type="submit" class="primary">Close cycle</button></div></form>';
+  d.onclose = null;
+  $("cancelCloseCycle").onclick = () => d.close();
+  $("cc-date").onchange = () => {
+    const picked = $("cc-date").value;
+    const match = rs.find((r) => r.date === picked);
+    if (match) $("cc-val").value = match.value;
+  };
+  $("closeCycleForm").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const closeDate = $("cc-date").value;
+      const closingValue = Number($("cc-val").value);
+      const reset = !!$("cc-reset").checked;
+      const next = E.closeCycle(s, id, closeDate, closingValue, reset);
+      await commit(next);
+      d.close();
+      render();
+      toast("Cycle closed. New cycle started from " + dt(closeDate) + ".");
+    } catch (err) {
+      error(err);
+    }
+  };
+  d.showModal();
+}
 function readSlabsFromDom() {
   const rows = Array.from(document.querySelectorAll("#slab-list .slab-row"));
   return rows.map((row) => {
@@ -1327,6 +1385,8 @@ async function action(a, id, date) {
       id: null,
     };
     navTo("add");
+  } else if (a === "close-cycle") {
+    openCloseCycleDialog(id);
   } else if (a === "edit") {
     const r = s.readings.find((r) => r.id === id);
     draft = { note: "", reset: false, ...r };

@@ -35,21 +35,59 @@ test("month() clamps end-of-month anchor days properly", () => {
   assert.equal(MW.month("2026-01-31", 3, 31), "2026-04-30");
 });
 
-test("cycles() generates monthly cycles and splits on schedule change", () => {
+test("cycles() keeps active cycle open past renewal day until closed", () => {
   const m = {
     id: "m1",
     name: "Meter 1",
-    plans: [
-      { start: "2026-01-05", day: 5, target: 150 },
-      { start: "2026-02-15", day: 15, target: 180 },
-    ],
+    plans: [{ start: "2026-01-13", day: 13, target: 150 }],
   };
-  const cs = MW.cycles(m, "2026-03-20");
-  assert.equal(cs.length, 4);
-  assert.deepEqual(cs[0], { start: "2026-01-05", end: "2026-02-05", target: 150, day: 5 });
-  assert.deepEqual(cs[1], { start: "2026-02-05", end: "2026-02-15", target: 150, day: 5 });
-  assert.deepEqual(cs[2], { start: "2026-02-15", end: "2026-03-15", target: 180, day: 15 });
-  assert.deepEqual(cs[3], { start: "2026-03-15", end: "2026-04-15", target: 180, day: 15 });
+  const cs = MW.cycles(m, "2026-02-20");
+  assert.equal(cs.length, 1);
+  assert.deepEqual(cs[0], {
+    start: "2026-01-13",
+    end: "2026-02-13",
+    target: 150,
+    day: 13,
+  });
+});
+
+test("closeCycle() archives summary, removes old readings, and starts new cycle", () => {
+  const s = makeState({
+    meters: [
+      {
+        id: "narendra",
+        name: "Narendra",
+        floor: "Ground Floor",
+        plans: [{ start: "2026-01-13", day: 13, target: 150 }],
+      },
+    ],
+    readings: [
+      { id: "r1", meter: "narendra", date: "2026-01-13", value: 1000, photo: null },
+      { id: "r2", meter: "narendra", date: "2026-01-25", value: 1060, photo: null },
+    ],
+  });
+  const c = MW.cycles(s.meters[0], "2026-02-16")[0];
+  const calc = MW.calculate(s, s.meters[0], c, "2026-02-16");
+  assert.equal(calc.overdueDays, 3);
+  assert.equal(calc.closed, false);
+
+  const next = MW.closeCycle(s, "narendra", "2026-02-16", 1142, false, "2026-02-20");
+  assert.equal(next.meters[0].closedCycles.length, 1);
+  assert.deepEqual(next.meters[0].closedCycles[0], {
+    start: "2026-01-13",
+    end: "2026-02-16",
+    target: 150,
+    consumed: 142,
+    openingValue: 1000,
+    closingValue: 1142,
+  });
+  assert.equal(next.readings.length, 1);
+  assert.equal(next.readings[0].date, "2026-02-16");
+  assert.equal(next.readings[0].value, 1142);
+
+  const nextCycle = MW.cycles(next.meters[0], "2026-02-20")[0];
+  assert.equal(nextCycle.start, "2026-02-16");
+  assert.equal(nextCycle.end, "2026-03-13");
 });
 
 test("boundary() returns confirmed, interpolated, and carry-forward estimates", () => {
