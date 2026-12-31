@@ -5,6 +5,9 @@ let period = "active",
   day = "",
   month = "",
   limit = 40;
+const openDays = new Set();
+let historyScroll = 0,
+  visibleDays = [];
 let visibleRows = [],
   visibleGroups = [],
   cycleCount = 3,
@@ -26,15 +29,23 @@ function refreshTimeline() {
     .forEach((b) =>
       b.setAttribute("aria-pressed", String(historyMode === b.dataset.id)),
     );
+  const expanded = [...document.querySelectorAll("#records details")].map(
+    (el) => el.open,
+  );
   $("records").innerHTML = historyContent();
+  document.querySelectorAll("#records details").forEach((el, i) => {
+    if (expanded[i] !== undefined) el.open = expanded[i];
+  });
 }
 function resetHistory() {
+  openDays.clear();
   period = "active";
   day = month = "";
   limit = 40;
 }
 const range = (c) => dt(c.start) + " – " + dt(c.end);
-const keyFor = (c) => c.start + "/" + c.end;
+const keyFor = (c) =>
+  c.start + "/" + c.end + (c.start === c.end ? "/" + c.closingTime : "");
 function historyView() {
   const meters = s.meters.filter((m) => hf === "both" || m.id === hf);
   const past = new Map();
@@ -47,43 +58,57 @@ function historyView() {
     });
     return { m, c, x: E.calculate(s, m, c), index: m.closedCycles.length };
   });
-  const starts = new Map(current.map((g) => [g.m.id, g.c.start]));
+  const starts = new Map(current.map((g) => [g.m.id, g.c]));
   const keys = ["active", ...[...past.keys()].sort().reverse()];
-  if (s.readings.some((r) => r.date < starts.get(r.meter))) keys.push("stored");
+  if (
+    s.readings.some(
+      (r) => starts.has(r.meter) && !E.inPeriod(r, starts.get(r.meter), false),
+    )
+  )
+    keys.push("stored");
   if (!keys.includes(period)) resetHistory();
   const index = keys.indexOf(period);
   const groups = (visibleGroups = past.get(period) || current);
   const stored = period === "stored";
-  const rows = [];
+  visibleDays = [];
   for (const { m, c, closed } of groups) {
     if (closed && !c.detailed) continue;
-    const rs = E.readings(s, m);
-    const ends = new Set(m.closedCycles.map((cc) => cc.end));
-    const openings = new Set([
-      ...m.closedCycles.map((cc) => cc.start),
-      c.start,
-      active(m).start,
-    ]);
-    rs.forEach((r, i) => {
-      if (!stored && (r.date < c.start || (closed && r.date > c.end))) return;
-      const opening = openings.has(r.date),
-        closing = ends.has(r.date);
-      const span =
-        !stored && (opening || rs[i - 1]?.date < c.start)
-          ? null
-          : interval(rs[i - 1], r);
-      rows.push({
-        m,
-        r,
-        opening,
-        closing,
-        span,
-        prev: rs[i - 1],
-        locked: E.protectedReading(m, r),
-      });
-    });
+    const all = E.readings(s, m);
+    const rs = stored ? all : all.filter((r) => E.inPeriod(r, c, !!closed));
+    const endings = new Set(),
+      openings = new Set();
+    const mark = (set, r) => {
+      if (r) set.add(r.id);
+    };
+    const lookup = new Map(all.map((r) => [r.date + "T" + (r.time || ""), r]));
+    mark(openings, all[0]);
+    for (const cc of m.closedCycles) {
+      if (!cc.estimatedOpening)
+        mark(openings, lookup.get(cc.start + "T" + (cc.openingTime || "")));
+      if (!cc.estimatedClosing) {
+        const end = lookup.get(cc.end + "T" + (cc.closingTime || ""));
+        mark(endings, end);
+        mark(openings, end);
+      }
+    }
+    if (!stored && !c.estimatedOpening && rs[0]?.date === c.start)
+      mark(openings, rs[0]);
+    const locked = E.protection(m, starts.get(m.id));
+    for (const g of E.dailyGroups(rs)) {
+      g.m = m;
+      g.key = m.id + "_" + g.date;
+      for (const item of g.items) {
+        const { r } = item;
+        item.m = m;
+        item.opening = openings.has(r.id);
+        item.closing = endings.has(r.id);
+        item.locked = locked(r);
+      }
+      visibleDays.push(g);
+    }
   }
-  visibleRows = rows.sort((a, b) => b.r.date.localeCompare(a.r.date));
+  visibleDays.sort((a, b) => b.date.localeCompare(a.date));
+  visibleRows = visibleDays.flatMap((g) => g.items.slice().reverse());
   const same = current.every((g) => keyFor(g.c) === keyFor(current[0].c));
   const labels = (key) =>
     key === "active"
@@ -92,7 +117,8 @@ function historyView() {
         : "Different billing periods"
       : key === "stored"
         ? "All retained readings"
-        : key.split("/").map(dt).join(" – ");
+        : key.split("/").slice(0, 2).map(dt).join(" – ") +
+          (key.split("/")[2] ? " · " + timeLabel(key.split("/")[2]) : "");
   const arrow = (action, icon, label, i) =>
     keys[i] && keys[i] !== "stored" && !stored
       ? iconButton(action, icon, label, keys[i])
@@ -112,7 +138,7 @@ function historyView() {
     ${
       stored
         ? ""
-        : `<section class="card cycle-list">${
+        : `<section class="card cycle-list ${groups.length === 2 && groups.every((g) => g.m.name.length <= 14 && units(g.x.consumed).length < 13 && units(g.c.target).length < 12) ? "paired" : ""}">${
             groups.length > 3
               ? `<details><summary>${icons.bolt} Usage and reports · ${groups.length} meters</summary>${groups.map(cycleRow).join("")}</details>`
               : groups.map(cycleRow).join("")
@@ -132,7 +158,8 @@ function historyView() {
     <div id="records">${historyContent()}</div></section></div>`;
 }
 function cycleRow({ m, c, x, closed }) {
-  const tariff = c.tariff || s.settings.tariff;
+  const tariff = c.scheduled ? c.tariff : c.tariff || s.settings.tariff;
+  const estimated = x.estimated || c.estimatedOpening || c.estimatedClosing;
   const status = closed
     ? x.consumed > c.target
       ? "Limit Exceeded"
@@ -141,13 +168,13 @@ function cycleRow({ m, c, x, closed }) {
   const percent = x.consumed === null ? null : (x.consumed / c.target) * 100;
   return `<div class="cycle-row tint" ${tone(m)}>
     <div class="row between">${identity(m, true)}${pill(status)}</div>
-    ${!closed && (x.overdueDays || visibleGroups.some((g) => keyFor(g.c) !== keyFor(c))) ? `<small>${range(c)}${x.overdueDays ? " · Overdue" : ""}</small>` : ""}
-    <div class="row between"><strong>${x.estimated ? "≈ " : ""}${fmt(x.consumed, 5)} / ${units(c.target)}</strong>
+    ${!closed && visibleGroups.some((g) => keyFor(g.c) !== keyFor(c)) ? `<small>${range(c)}</small>` : ""}${x.overdueDays ? "<small>Overdue</small>" : ""}
+    <div class="row between"><strong>${estimated ? "≈ " : ""}${fmt(x.consumed, 5)} / ${units(c.target)}</strong>
     <b>${percent == null ? "—" : fmt(percent, 1) + "%"}</b></div>
     <div class="progress"><i style="width:${Math.min(100, percent || 0)}%"></i></div>
-    <div class="row between wrap">${summaryButton(m, closed ? c.start : "")}
-    ${tariff.enabled ? `<small>Est. ${esc(fmtMoney(E.estimateBill(x.consumed, tariff), tariff))}</small>` : ""}</div>
-    ${closed ? `<small>${c.estimatedOpening ? "Estimated opening" : "Opening"} ${units(c.openingValue)} · Final ${units(c.closingValue)}</small>` : ""}
+    <div class="row between wrap">${summaryButton(m, closed ? keyFor(c) : "", visibleGroups.length === 2)}
+    ${tariff?.enabled ? `<small>Est. ${esc(fmtMoney(E.estimateBill(x.consumed, tariff), tariff))}</small>` : ""}</div>
+    ${closed ? `<small>${c.estimatedOpening ? "Estimated opening" : "Opening"} ${units(c.openingValue)} · ${c.estimatedClosing ? "Estimated closing" : "Final"} ${units(c.closingValue)}</small>` : ""}
     ${closed && !c.detailed && visibleRows.length ? "<small>Detailed readings are unavailable for this older cycle.</small>" : ""}
   </div>`;
 }
@@ -175,6 +202,8 @@ function analyticsView() {
             v &&
             v.consumed != null &&
             !v.estimated &&
+            !v.estimatedOpening &&
+            !v.estimatedClosing &&
             v.through === point.through &&
             !!v.partial === !!point.partial,
         )
@@ -224,8 +253,8 @@ function comparison(points) {
           !p.partial && prev?.consumed
             ? ((n - prev.consumed) / prev.consumed) * 100
             : null;
-        return `<div class="point"><small>${p.partial ? "Partial · through " + dt(p.through) + "<br>" : "Closed · "}${range(p)}</small>
-        <div class="row between wrap"><strong>${p.estimated || p.estimatedOpening ? "≈ " : ""}${units(n)}</strong><span>${rateLabel(days && n != null ? n / days : null)}</span></div>
+        return `<div class="point"><small>${p.partial ? "Partial · through " + dt(p.through) + "<br>" : p.estimatedClosing || p.estimatedOpening ? "Estimated · " : "Closed · "}${range(p)}</small>
+        <div class="row between wrap"><strong>${p.estimated || p.estimatedOpening || p.estimatedClosing ? "≈ " : ""}${units(n)}</strong><span>${rateLabel(days && n != null ? n / days : null)}</span></div>
         ${plot(n, max)}
         <small>${n == null ? "Insufficient readings" : fmt((n / p.target) * 100, 1) + "% of " + units(p.target)}${change == null ? "" : " · " + (change > 0 ? "+" : "") + fmt(change, 1) + "% vs prior"}</small></div>`;
       })
@@ -242,10 +271,11 @@ function intervalChart(rows) {
       .slice(0, limit)
       .map((item) => {
         const { r, span, prev } = item;
+        const intraday = span.avg == null;
         return `<button class="interval" data-action="reading" data-id="${esc(r.id)}">
-        <small>${dt(prev.date)} – ${dt(r.date)} · ${duration(span.days)}</small>
-        <span class="row between wrap"><b>${totals ? units(span.used) : rateLabel(span.avg)}</b>${totals ? rateLabel(span.avg) : units(span.used)}</span>
-        ${plot(value(item), max)}</button>`;
+        <small>${!span.days ? dt(r.date) + " · " + (timeLabel(prev.time) || "Time unknown") + " – " + timeLabel(r.time) : when(prev) + " – " + when(r)} · ${elapsedLabel(span)}</small>
+        <span class="row between wrap"><b>${totals || intraday ? units(span.used) : rateLabel(span.avg)}</b>${intraday ? (span.days ? "Under 24h" : "Intraday") : totals ? rateLabel(span.avg) : units(span.used)}</span>
+        ${intraday && !totals ? "" : plot(value(item), max)}</button>`;
       })
       .join("")}
     ${rows.length > limit ? '<button class="textbtn" data-action="more">More intervals</button>' : ""}`;
@@ -262,32 +292,90 @@ document.addEventListener("change", (e) => {
     refreshTimeline();
   }
 });
+function marks(items) {
+  return (
+    (items.some(({ r }) => r.note)
+      ? '<span aria-label="Note">' + icons.note + "</span>"
+      : "") +
+    (items.some(({ r }) => photoIds.has(r.id))
+      ? '<span aria-label="Photo">' + icons.camera + "</span>"
+      : "")
+  );
+}
+function itemRow(item, inner = false) {
+  const { m, r, span, prev, opening, closing, locked } = item;
+  const label = [
+    !inner && timeLabel(r.time),
+    r.reset && "Reset · gap excluded",
+    closing ? "Closing & opening" : opening && "Opening",
+    locked && !closing && "Closed",
+    m.archived && "Archived",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const usage = span
+    ? "+" + units(span.used) + (span.days > 1 ? " since " + dt(prev.date) : "")
+    : "";
+  return `<div class="entry tint ${inner ? "intraday" : ""}" ${tone(m)}>
+    <button class="reading" data-action="reading" data-id="${esc(r.id)}">
+      ${inner ? "" : avatar(m)}<span><strong>${inner ? timeLabel(r.time) || "Time unknown" : esc(m.name)}</strong>${label ? "<small>" + label + "</small>" : ""}</span>
+      <span><strong>${units(r.value)}</strong><small>${usage} ${marks([item])}</small></span>
+    </button>${iconButton("actions", "more", "Actions for " + m.name + ", " + when(r), r.id)}</div>`;
+}
+function dayItems(group) {
+  return group.items
+    .slice()
+    .reverse()
+    .map((item) => itemRow(item, true))
+    .join("");
+}
+function dailyRow(g) {
+  if (g.items.length === 1) return itemRow(g.items[0]);
+  const { m, key, items, last, prev, used } = g;
+  const flags = [
+    items.some((x) => x.closing)
+      ? "Boundary"
+      : items.every((x) => x.locked)
+        ? "Closed"
+        : "",
+    g.reset ? "Reset · gap excluded" : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const context =
+    prev && !g.reset
+      ? "since " + dt(prev.date)
+      : g.reset
+        ? "recorded"
+        : "within day";
+  const open = openDays.has(key);
+  return `<div class="day-group tint" ${tone(m)}>
+  <button class="reading daily" data-action="daily" data-id="${key}" aria-expanded="${open}" aria-controls="items-${key}">
+    ${avatar(m)}<span><strong>${esc(m.name)}</strong><small>${items.length} readings${last.time ? " · Last " + timeLabel(last.time) : ""}</small>${flags ? "<small>" + flags + "</small>" : ""}</span>
+    <span class="day-value"><strong>${units(last.value)}</strong><small>${used == null ? "" : "+" + units(used)} ${marks(items)}</small>${used != null ? "<small>" + context + "</small>" : ""}</span>${icons.back}
+  </button><div id="items-${key}" ${open ? "" : "hidden"}>${open ? dayItems(g) : ""}</div></div>`;
+}
 function timeline(rows) {
   if (!rows.length)
     return `<div class="empty">${icons.calendar}<p>No readings ${historyMode === "1" ? "on " + dt(day) : "in this period"}.</p></div>`;
+  const groups =
+    historyMode === "1"
+      ? visibleDays.filter((g) => g.date === day)
+      : visibleDays;
+  let heading = "";
   return (
-    rows
+    groups
       .slice(0, limit)
-      .map(({ m, r, span, opening, closing, locked }) => {
-        const id = esc(r.id);
-        const label = [
-          r.reset && "Reset / replacement",
-          closing ? "Closing · shared opening" : opening && "Opening",
-          locked && "Closed",
-          m.archived && "Archived",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        return `<div class="entry tint" ${tone(m)}>
-      <button class="reading" data-action="reading" data-id="${id}">
-        ${avatar(m)}<span><strong>${esc(m.name)}</strong><small>${dt(r.date)}</small>${label ? `<small>${label}</small>` : ""}</span>
-        <span><strong>${units(r.value)}</strong><small>${span ? `+${fmt(span.used, 5)} kWh · ${fmt(span.avg)} kWh/day` : label ? "" : "Baseline"}
-        ${r.note ? '<span aria-label="Note">' + icons.note + "</span>" : ""}${photoIds.has(r.id) ? '<span aria-label="Photo">' + icons.camera + "</span>" : ""}</small></span>
-      </button>${iconButton("actions", "more", `Actions for ${m.name}, ${dt(r.date)}`, r.id)}
-    </div>`;
+      .map((g) => {
+        const title =
+          heading !== g.date && historyMode !== "1"
+            ? '<h3 class="date-heading">' + dt(g.date) + "</h3>"
+            : "";
+        heading = g.date;
+        return title + dailyRow(g);
       })
       .join("") +
-    (rows.length > limit
+    (groups.length > limit
       ? '<button class="textbtn full" data-action="more">Show more readings</button>'
       : "")
   );
@@ -300,6 +388,9 @@ function calendarView(rows) {
     if (!dates.has(r.date)) dates.set(r.date, []);
     dates.get(r.date).push(m);
   }
+  const boundaries = new Set(
+    rows.filter((row) => row.opening || row.closing).map((row) => row.r.date),
+  );
   const next = E.month(month, 1);
 
   return `<div class="row between">${iconButton("month", "back", "Previous month", E.month(month, -1))}
@@ -310,37 +401,47 @@ function calendarView(rows) {
       .join("")}
       ${Array.from({ length: E.days(month, next) }, (_, i) => {
         const date = month.slice(0, 8) + String(i + 1).padStart(2, "0");
-        const meters = dates.get(date) || [];
-        return `<button data-action="day" data-date="${date}" aria-pressed="${date === day}"
+        const entries = dates.get(date) || [];
+        const meters = [...new Set(entries)];
+        return `<button class="${boundaries.has(date) ? "boundary" : ""}" data-action="day" data-date="${date}" aria-pressed="${date === day}"
           ${date === today() ? 'aria-current="date"' : ""} ${i ? "" : `style="grid-column:${new Date(month).getUTCDay() + 1}"`}
-          aria-label="${dt(date)}, ${meters.length} readings ${meters.map((m) => esc(m.name)).join(", ")}">
+          aria-label="${dt(date)}, ${boundaries.has(date) ? "cycle boundary, " : ""}${entries.length} readings ${meters.map((m) => esc(m.name)).join(", ")}">
           ${i + 1}<span>${meters
             .slice(0, 3)
             .map((m) => `<i class="tint" ${tone(m)}></i>`)
             .join("")}${meters.length > 3 ? "+" : ""}</span></button>`;
       }).join("")}
-    </div><h3>${dt(day)}</h3>${timeline(rows.filter(({ r }) => r.date === day))}`;
+    </div>${boundaries.size ? "<small>Square marks indicate a cycle boundary.</small>" : ""}<h3>${dt(day)}</h3>${timeline(rows.filter(({ r }) => r.date === day))}`;
 }
 function readingSheet(id, detail) {
   const r = s.readings.find((r) => r.id === id),
     m = meter(r.meter);
   const span = visibleRows.find((row) => row.r.id === id)?.span;
   const locked = E.protectedReading(m, r);
-  const cc = m.closedCycles.find((c) => r.date >= c.start && r.date <= c.end);
-  const opening = r.date === m.plans[0].start;
+  const cc =
+    m.closedCycles.find((c) => keyFor(c) === period) ||
+    m.closedCycles.find((c) => E.inPeriod(r, c));
+  const opening = E.isOpening(s, m, r);
   const choice = (action, icon, name) => option(action, icon, name, "", id);
   sheet(
     detail ? "Reading details" : "Reading actions",
     `<div class="tint stack" ${tone(m)}>
-    ${identity(m)}${line(dt(r.date), units(r.value))}
+    ${identity(m)}${line(when(r), units(r.value))}
     ${locked ? `<p class="notice">${cc ? "Closed cycle · " + range(cc) : "Earlier schedule"} · Value locked</p>` : ""}
     ${
       detail
         ? `<div>${
             span
-              ? line("Usage over " + span.days + "d", units(span.used)) +
-                line("Average", fmt(span.avg) + " kWh/day")
-              : `<p>${r.reset ? "Meter reset or replacement" : "Opening reading"}</p>`
+              ? line(
+                  span.seconds == null && !span.days
+                    ? "Recorded change"
+                    : "Usage over " + elapsedLabel(span),
+                  units(span.used),
+                ) +
+                (span.avg != null
+                  ? line("Average", fmt(span.avg) + " kWh/day")
+                  : "")
+              : `<p>${r.reset ? "Meter reset or replacement · gap excluded" : opening || visibleRows.find((x) => x.r.id === id)?.opening ? "Opening reading" : "No measured interval"}</p>`
           }
       ${r.note ? `<p class="notice">${esc(r.note)}</p>` : ""}</div>`
         : choice("reading", "info", "View details")

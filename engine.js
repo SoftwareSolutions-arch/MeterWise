@@ -24,10 +24,40 @@
     first.setUTCDate(Math.min(anchor, last));
     return first.toISOString().slice(0, 10);
   };
+  // Local wall-clock time is independent of creation time. A legacy
+  // date-only reading is the first observation of that date, with no clock.
+  const nowTime = () => new Date().toTimeString().slice(0, 8);
+  const clock = (time) =>
+    !time ? "" : time.length === 5 ? time + ":00" : time;
+  const validTime = (time) =>
+    typeof time === "string" &&
+    /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(time);
+  function compare(a, b) {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    const x = clock(a.time),
+      y = clock(b.time);
+    return x === y ? 0 : x < y ? -1 : 1;
+  }
+  const startOf = (c) => ({ date: c.start, time: c.openingTime });
+  const endOf = (c) => ({ date: c.end, time: c.closingTime });
+  const inPeriod = (r, c, closed = true) =>
+    compare(r, startOf(c)) >= 0 && (!closed || compare(r, endOf(c)) <= 0);
+  const endpoint = (r, side) =>
+    r?.time ? { [side + "Id"]: r.id, [side + "Time"]: r.time } : {};
+  const shared = (m, start) => {
+    const cc = m.closedCycles?.at(-1);
+    return cc?.end === start && cc.closingTime
+      ? { openingTime: cc.closingTime, openingId: cc.closingId }
+      : {};
+  };
+  function checkTime(r) {
+    if (r.time != null && !validTime(r.time))
+      throw Error("Choose a valid measurement time.");
+    if (r.date === today() && clock(r.time) > nowTime())
+      throw Error("Choose a reading time that has already passed.");
+  }
   const readings = (s, m) =>
-    s.readings
-      .filter((r) => r.meter === m.id)
-      .sort((a, b) => a.date.localeCompare(b.date));
+    s.readings.filter((r) => r.meter === m.id).sort(compare);
   const nextRenewalDate = (start, day) => {
     const [y, m] = start.split("-").map(Number);
     const lastInStartMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
@@ -48,6 +78,7 @@
     if (end <= activePlan.start) throw Error("Invalid cycle boundary");
     return [
       {
+        ...shared(m, activePlan.start),
         start: activePlan.start,
         end,
         target: activePlan.target,
@@ -67,9 +98,17 @@
   });
   const defaultFloor = (id) =>
     id === "narendra" ? "Ground Floor" : id === "umang" ? "First Floor" : "";
-  const boundary = (rs, date) => {
-    const exact = rs.find((r) => r.date === date);
-    if (exact) return { value: exact.value, kind: "confirmed", date };
+  const boundary = (rs, date, time) => {
+    const exact = rs.find(
+      (r) => r.date === date && (!time || clock(r.time) === clock(time)),
+    );
+    if (exact)
+      return {
+        value: exact.value,
+        kind: "confirmed",
+        date,
+        ...(exact.time ? { time: exact.time, id: exact.id } : {}),
+      };
     const before = rs.filter((r) => r.date < date).at(-1),
       after = rs.find((r) => r.date > date);
     if (!before) return null;
@@ -94,23 +133,79 @@
   };
   const rounded = (v) => Math.round(v * 1e9) / 1e9;
   function consumedBetween(rs, o, terminal) {
-    const resets = rs.filter(
-      (r) => r.reset && r.date > o.date && r.date <= terminal.date,
-    );
-    if (!resets.length) return Math.max(0, rounded(terminal.value - o.value));
-    let total = 0,
-      segStart = o.value,
-      segDate = o.date;
-    for (const rr of resets) {
-      const prev = rs
-        .filter((r) => r.date < rr.date && r.date >= segDate)
-        .at(-1);
-      if (prev) total += Math.max(0, prev.value - segStart);
-      segStart = rr.value;
-      segDate = rr.date;
+    let start = o.value,
+      last = o.value,
+      total = 0;
+    for (const r of rs) {
+      if (compare(r, o) <= 0 || compare(r, terminal) > 0) continue;
+      if (r.reset) {
+        total += Math.max(0, last - start);
+        start = r.value;
+      }
+      last = r.value;
     }
-    total += Math.max(0, terminal.value - segStart);
-    return rounded(total);
+    return rounded(total + Math.max(0, terminal.value - start));
+  }
+  function interval(prev, current) {
+    if (!prev || current.reset || compare(prev, current) >= 0) return null;
+    const span = days(prev.date, current.date);
+    const used = rounded(current.value - prev.value);
+    const seconds =
+      prev.time && current.time
+        ? (Date.parse(current.date + "T" + clock(current.time) + "Z") -
+            Date.parse(prev.date + "T" + clock(prev.time) + "Z")) /
+          1000
+        : null;
+    // Never turn a short, known interval into a full-day rate.
+    const measured = seconds == null ? span : seconds / 86400;
+    return {
+      days: span,
+      used,
+      avg: measured >= 1 ? used / measured : null,
+      seconds,
+    };
+  }
+  // Input is sorted and cycle-filtered. Never link different meters.
+  function dailyGroups(rs) {
+    const groups = [];
+    const latest = new Map();
+    for (const r of rs) {
+      let group = latest.get(r.meter);
+      const prev = group?.last;
+      if (group?.date !== r.date) {
+        group = {
+          meter: r.meter,
+          date: r.date,
+          first: r,
+          prev,
+          items: [],
+          reset: false,
+          used: null,
+        };
+        groups.push(group);
+        latest.set(r.meter, group);
+      }
+      const span = interval(prev, r);
+      group.items.push({ r, span, prev });
+      group.last = r;
+      group.reset ||= !!r.reset;
+      if (span) group.used = rounded((group.used ?? 0) + span.used);
+    }
+    return groups;
+  }
+  function neighbors(rs, r) {
+    let lo = 0,
+      hi = rs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (compare(rs[mid], r) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return {
+      prev: rs[lo - 1],
+      next: rs[lo],
+      duplicate: !!rs[lo] && compare(rs[lo], r) === 0,
+    };
   }
   function billBreakdown(kwh, tariff) {
     if (
@@ -158,8 +253,18 @@
     return billBreakdown(kwh, tariff)?.total ?? null;
   }
   function calculate(s, m, c, asOf = today()) {
-    const rs = readings(s, m),
-      o = boundary(rs, c.start),
+    // A scheduled start without an exact reading needs only its nearest
+    // predecessor for interpolation. Older cycles cannot affect this rate.
+    const rs = [];
+    let preceding;
+    for (const r of s.readings) {
+      if (r.meter !== m.id) continue;
+      if (inPeriod(r, c, false)) rs.push(r);
+      else if (!preceding || compare(r, preceding) > 0) preceding = r;
+    }
+    rs.sort(compare);
+    if (preceding && rs[0]?.date !== c.start) rs.unshift(preceding);
+    const o = boundary(rs, c.start, c.openingTime),
       closed = false,
       exact = rs.filter((r) => r.date >= c.start && r.date <= asOf),
       last = exact.at(-1);
@@ -178,9 +283,9 @@
         remainingFromReading > 0
           ? Math.max(0, remaining) / remainingFromReading
           : null,
-      previous = exact.at(-2),
+      previous = exact.findLast((r) => r.date < last.date),
       recent =
-        previous && last && !last.reset
+        previous && last && !exact.some((r) => r.reset && r.date === last.date)
           ? (last.value - previous.value) / days(previous.date, last.date)
           : null;
     const forecast = projected;
@@ -218,11 +323,19 @@
     };
   }
   function protectedReading(m, r, asOf = today()) {
+    return protection(m, cycles(m, asOf)[0])(r);
+  }
+  function protection(m, c) {
+    const start = startOf(c),
+      last = m.closedCycles?.at(-1);
+    const end = last && !last.estimatedClosing && endOf(last);
+    return (r) => compare(r, start) < 0 || (!!end && compare(r, end) <= 0);
+  }
+  function isOpening(s, m, r) {
+    const c = cycles(m)[0];
     return (
-      r.date < cycles(m, asOf)[0].start ||
-      (m.closedCycles || []).some(
-        (cc) => r.date >= cc.start && r.date <= cc.end,
-      )
+      r.date === c.start &&
+      readings(s, m).find((x) => inPeriod(x, c, false))?.id === r.id
     );
   }
   // A photo is eligible only inside a completed period, strictly before
@@ -235,7 +348,7 @@
       s.meters.map((m) => [
         m.id,
         {
-          start: cycles(m, asOf)[0].start,
+          opening: startOf(cycles(m, asOf)[0]),
           closed: m.closedCycles || [],
         },
       ]),
@@ -243,18 +356,16 @@
     return s.readings
       .filter((r) => {
         if (!ids.has(r.id)) return false;
-        const { start, closed } = meters.get(r.meter);
+        const { opening, closed } = meters.get(r.meter);
         return (
-          r.date < start &&
+          compare(r, opening) < 0 &&
           (policy === "manual" || month(r.date, policy) <= asOf) &&
-          closed.some(
-            (cc) => cc.detailed && r.date >= cc.start && r.date <= cc.end,
-          )
+          closed.some((cc) => cc.detailed && inPeriod(r, cc))
         );
       })
       .map((r) => r.id);
   }
-  function validateReading(s, r, ignore) {
+  function validateReading(s, r, ignore, sorted) {
     if (!s.meters.some((m) => m.id === r.meter))
       throw Error("Select a valid meter.");
     const m = s.meters.find((m) => m.id === r.meter);
@@ -263,7 +374,7 @@
       throw Error("Reading identity cannot change.");
     if (old && protectedReading(m, old)) {
       if (
-        old.date !== r.date ||
+        compare(old, r) !== 0 ||
         r.value !== old.value ||
         !!r.reset !== !!old.reset
       )
@@ -272,6 +383,7 @@
         throw Error("Invalid reading note.");
       return;
     }
+    checkTime(r);
     if (!validDate(r.date) || r.date > today() || protectedReading(m, r))
       throw Error(
         "Choose an unprotected date in the active cycle through today.",
@@ -282,15 +394,35 @@
       if (typeof r.note !== "string" || r.note.length > 200)
         throw Error("Reading note must be 200 characters or fewer.");
     }
-    if (r.reset && r.date === m.plans[0].start)
-      throw Error("Initial opening reading cannot be marked as a meter reset.");
-    const rs = readings(s, m).filter((x) => x.id !== ignore);
-    if (rs.some((x) => x.date === r.date))
+    const rs = sorted || readings(s, m).filter((x) => x.id !== ignore);
+    const { prev, next, duplicate } = neighbors(rs, r);
+    if (duplicate)
       throw Error(
-        "A reading already exists for this meter and date. Edit it in History.",
+        "A reading already exists at this time. Edit it in History or choose another time.",
       );
-    const prev = rs.filter((x) => x.date < r.date).at(-1),
-      next = rs.find((x) => x.date > r.date);
+    if (
+      old &&
+      old.date === m.plans[0].start &&
+      (!rs.length || compare(old, rs[0]) < 0) &&
+      (r.date !== old.date || prev)
+    )
+      throw Error("Keep the initial opening at the start of the cycle.");
+    if (!prev && r.reset)
+      throw Error("Initial opening reading cannot be marked as a meter reset.");
+    if (
+      prev &&
+      next &&
+      !r.reset &&
+      !next.reset &&
+      (r.value < prev.value || r.value > next.value)
+    )
+      throw Error(
+        "Reading must be between " +
+          prev.value +
+          " and " +
+          next.value +
+          " kWh for this time.",
+      );
     if (prev && !r.reset && r.value < prev.value)
       throw Error(
         "Reading cannot be lower than " +
@@ -342,7 +474,85 @@
     });
     return { enabled, currency, fixedCharge, slabs };
   }
-  function validateBackup(s) {
+  // Scheduled starts partition the open period. An inferred endpoint is
+  // metadata only. Never add a synthetic measurement to the reading list.
+  function renewalSummary(rs, plan, end, tariff) {
+    const start = plan.start;
+    const opening = boundary(rs, start, plan.openingTime),
+      closing = boundary(rs, end);
+    if (!opening || !closing) throw Error("Missing reading before renewal.");
+    const edges = {
+      ...endpoint(opening, "opening"),
+      ...endpoint(closing, "closing"),
+    };
+    const rows = rs.filter((r) => inPeriod(r, { start, end, ...edges }));
+    return {
+      ...edges,
+      start,
+      end,
+      target: plan.target,
+      scheduled: true,
+      detailed: true,
+      openingValue: opening.value,
+      closingValue: closing.value,
+      estimatedOpening: opening.kind === "estimated",
+      estimatedClosing: closing.kind === "estimated",
+      readingCount: rows.length,
+      consumed: consumedBetween(rows, opening, closing),
+      tariff: tariff == null ? null : validateTariff(tariff),
+    };
+  }
+  // Only the trailing estimates depend on measurements in the active
+  // period. Reconcile them when an actual reading becomes available.
+  function refreshEstimates(state, meterId) {
+    const m = state.meters.find((item) => item.id === meterId);
+    const list = m.closedCycles || [];
+    if (!list.at(-1)?.estimatedClosing) return;
+    const rs = readings(state, m);
+    for (let i = list.length - 1; i >= 0 && list[i].estimatedClosing; i--) {
+      const old = list[i];
+      list[i] = renewalSummary(rs, old, old.end, old.tariff);
+    }
+  }
+  function applyRenewals(state, asOf = today()) {
+    let changed = false;
+    for (const m of state.meters) {
+      if (!m.plans[1] || m.plans[1].start > asOf) continue;
+      const rs = readings(state, m);
+      m.closedCycles ??= [];
+      while (m.plans[1]?.start <= asOf) {
+        const [plan, next] = m.plans;
+        if (m.closedCycles.at(-1)?.end > plan.start || next.start <= plan.start)
+          throw Error("Overlapping billing schedules.");
+        m.closedCycles.push(
+          renewalSummary(
+            rs,
+            { ...plan, ...shared(m, plan.start) },
+            next.start,
+            next.previousTariff,
+          ),
+        );
+        m.plans.shift();
+        delete next.previousTariff;
+        changed = true;
+      }
+    }
+    if (changed) state.settings.changedSinceBackup = true;
+    return changed;
+  }
+  function validatePhoto(photo) {
+    if (
+      photo !== undefined &&
+      photo !== null &&
+      (typeof photo !== "string" ||
+        !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(
+          photo,
+        ) ||
+        photo.length > 4e6)
+    )
+      throw Error("Invalid attached photo.");
+  }
+  function validateBackup(s, asOf = today()) {
     if (
       !s ||
       ![1, 2, 3].includes(s.version) ||
@@ -393,7 +603,12 @@
       }
       if (
         m.plans[0].start > today() ||
-        !s.readings.some((r) => r.meter === m.id && r.date === m.plans[0].start)
+        (!s.readings.some(
+          (r) => r.meter === m.id && r.date === m.plans[0].start,
+        ) &&
+          !m.closedCycles?.some?.(
+            (cc) => cc.estimatedClosing && cc.end === m.plans[0].start,
+          ))
       )
         throw Error("Initial opening reading is missing.");
     }
@@ -425,16 +640,8 @@
         (r.note != null && (typeof r.note !== "string" || r.note.length > 200))
       )
         throw Error("Invalid reading in backup.");
-      if (
-        r.photo !== undefined &&
-        r.photo !== null &&
-        (typeof r.photo !== "string" ||
-          !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(
-            r.photo,
-          ) ||
-          r.photo.length > 4e6)
-      )
-        throw Error("Invalid attached photo.");
+      checkTime(r);
+      validatePhoto(r.photo);
     }
     // One sorted pass per meter, including historical rows. Never apply
     // interactive editing restrictions to an otherwise valid restore.
@@ -443,23 +650,32 @@
       for (let i = 1; i < rs.length; i++) {
         const r = rs[i],
           prev = rs[i - 1];
-        if (r.date === prev.date || (!r.reset && r.value < prev.value))
-          throw Error("Duplicate date or decreasing reading without a reset.");
+        if (compare(r, prev) === 0 || (!r.reset && r.value < prev.value))
+          throw Error(
+            "Duplicate timestamp or decreasing reading without a reset.",
+          );
       }
-      if (rs[0].reset) throw Error("Initial opening cannot be a reset.");
+      if (!rs.length || rs[0].reset)
+        throw Error("Initial opening cannot be a reset.");
       if (m.closedCycles !== undefined && !Array.isArray(m.closedCycles))
         throw Error("Invalid closed cycles.");
       const list = [...(m.closedCycles || [])].sort((a, b) =>
         a.start.localeCompare(b.start),
       );
       let end = "",
+        prior,
         i = 0;
       const history = list.map((cc) => {
         if (
           !validDate(cc.start) ||
           !validDate(cc.end) ||
           cc.start < end ||
-          cc.end <= cc.start ||
+          cc.end < cc.start ||
+          (cc.end === cc.start &&
+            (cc.scheduled || !cc.detailed || !cc.closingTime)) ||
+          [cc.openingTime, cc.closingTime].some(
+            (t) => t !== undefined && (!cc.detailed || !validTime(t)),
+          ) ||
           cc.end > m.plans[0].start ||
           !Number.isFinite(cc.target) ||
           cc.target <= 0 ||
@@ -472,7 +688,9 @@
             (!Number.isFinite(cc.openingValue) || cc.openingValue < 0))
         )
           throw Error("Invalid or overlapping closed cycle.");
+        const openingTime = cc.start === end ? prior?.closingTime : undefined;
         end = cc.end;
+        prior = cc;
         const result = {
           start: cc.start,
           end,
@@ -481,14 +699,44 @@
           openingValue: cc.openingValue ?? null,
           closingValue: cc.closingValue,
         };
+        if (cc.scheduled === true) {
+          const expected = renewalSummary(
+            rs,
+            { ...cc, openingTime },
+            end,
+            cc.tariff,
+          );
+          for (const key of [
+            "openingId",
+            "closingId",
+            "openingTime",
+            "closingTime",
+            "detailed",
+            "readingCount",
+            "estimatedOpening",
+            "estimatedClosing",
+            "openingValue",
+            "closingValue",
+            "consumed",
+          ])
+            if (expected[key] !== cc[key])
+              throw Error("Scheduled period does not match readings.");
+          return expected;
+        }
+        if (cc.estimatedClosing != null || cc.scheduled != null)
+          throw Error("Invalid scheduled period.");
         if (!cc.detailed) {
           if (cc.readingCount != null || cc.detailed != null)
             throw Error("Invalid historical detail marker.");
           return result;
         }
-        while (i < rs.length && rs[i].date < cc.start) i++;
+        while (
+          i < rs.length &&
+          compare(rs[i], { date: cc.start, time: openingTime }) < 0
+        )
+          i++;
         const first = i;
-        while (i < rs.length && rs[i].date < end) i++;
+        while (i < rs.length && compare(rs[i], endOf(cc)) < 0) i++;
         const rows = rs.slice(first, i + 1);
         const opening =
           rs[first]?.date === cc.start
@@ -497,7 +745,17 @@
               ? boundary(rs, cc.start)
               : null;
         if (
+          (first === i && cc.start === end) ||
           cc.detailed !== true ||
+          !rs[i] ||
+          compare(rs[i], endOf(cc)) !== 0 ||
+          cc.closingId !== (rs[i]?.time ? rs[i].id : undefined) ||
+          cc.openingId !== (opening?.time ? opening.id : undefined) ||
+          cc.openingTime !== opening?.time ||
+          cc.closingTime !== rs[i]?.time ||
+          !cc.tariff ||
+          typeof cc.estimatedOpening !== "boolean" ||
+          cc.estimatedOpening !== (rs[first]?.date !== cc.start) ||
           cc.readingCount !== rows.length ||
           !opening ||
           opening.value !== cc.openingValue ||
@@ -508,6 +766,8 @@
           throw Error("Historical readings and cycle summary do not match.");
         return {
           ...result,
+          ...endpoint(opening, "opening"),
+          ...endpoint(rs[i], "closing"),
           detailed: true,
           readingCount: rows.length,
           estimatedOpening: !!cc.estimatedOpening,
@@ -523,7 +783,7 @@
       ? s.settings.theme
       : "auto";
     const firstActive = s.meters.find((m) => !m.archived)?.id || s.meters[0].id;
-    return {
+    const result = {
       version: 3,
       meters: s.meters.map((m, index) => ({
         id: m.id,
@@ -544,6 +804,9 @@
           start: p.start,
           day: p.day,
           target: p.target,
+          ...(p.previousTariff == null
+            ? {}
+            : { previousTariff: validateTariff(p.previousTariff) }),
         })),
         closedCycles: histories[index],
       })),
@@ -551,6 +814,7 @@
         id: r.id,
         meter: r.meter,
         date: r.date,
+        ...(r.time ? { time: r.time } : {}),
         value: r.value,
         photo: r.photo || null,
         note: r.note ?? "",
@@ -566,6 +830,15 @@
         photoRetention: retention,
         lastCleanup: s.settings.lastCleanup || null,
         changedSinceBackup: !!s.settings.changedSinceBackup,
+        lastCompleteExport: validDate(s.settings.lastCompleteExport)
+          ? s.settings.lastCompleteExport
+          : null,
+        lastDataExport: validDate(s.settings.lastDataExport)
+          ? s.settings.lastDataExport
+          : null,
+        pendingPhotos: Array.isArray(s.settings.pendingPhotos)
+          ? [...new Set(s.settings.pendingPhotos.filter((id) => rids.has(id)))]
+          : null,
         lastBackup: validDate(s.settings.lastBackup)
           ? s.settings.lastBackup
           : null,
@@ -576,14 +849,18 @@
         theme,
       },
     };
+    applyRenewals(result, asOf);
+    return result;
   }
   function closeCycle(
     s,
     meterId,
     closeDate,
     closingValue,
-    reset = false,
+    reset,
     asOf = today(),
+    closingId,
+    closingTime,
   ) {
     const next = structuredClone(s);
     const m = next.meters.find((x) => x.id === meterId);
@@ -597,13 +874,28 @@
     )
       throw Error("Enter a valid non-negative closing reading.");
     const c = cycles(m, asOf)[0];
-    if (closeDate <= c.start)
+    if (closeDate < c.start)
       throw Error(
         "Closing date must be after the cycle start (" + c.start + ").",
       );
-    const existingOnClose = next.readings.find(
-      (r) => r.meter === meterId && r.date === closeDate,
+    const rs = readings(next, m);
+    const sameDate = rs.filter(
+      (r) => r.date === closeDate && inPeriod(r, c, false),
     );
+    const existingOnClose = closingId
+      ? sameDate.find((r) => r.id === closingId)
+      : sameDate.at(-1);
+    if (closingId && !existingOnClose)
+      throw Error("Choose a recorded closing reading.");
+    const point = existingOnClose || { date: closeDate, time: closingTime };
+    checkTime(point);
+    if (
+      closeDate === c.start &&
+      (!existingOnClose || !sameDate.length || compare(point, sameDate[0]) <= 0)
+    )
+      throw Error("Choose a closing reading after the cycle opening.");
+    if (reset === undefined) reset = !!existingOnClose?.reset;
+    if (typeof reset !== "boolean") throw Error("Invalid reset flag.");
     if (
       existingOnClose &&
       (existingOnClose.value !== closingValue ||
@@ -612,10 +904,9 @@
       throw Error(
         "Use the recorded closing value and reset status. Edit the reading in History first if needed.",
       );
-    const rs = readings(next, m);
-    const rsBeforeClose = rs.filter((r) => r.date < closeDate);
+    const rsBeforeClose = rs.filter((r) => compare(r, point) < 0);
     const prev = rsBeforeClose.at(-1);
-    const afterClose = rs.find((r) => r.date > closeDate);
+    const afterClose = rs.find((r) => compare(r, point) > 0);
     if (prev && !reset && closingValue < prev.value)
       throw Error(
         "Closing reading cannot be lower than " +
@@ -636,18 +927,28 @@
       id: globalThis.crypto?.randomUUID?.() || "r_" + Date.now(),
       meter: meterId,
       date: closeDate,
+      ...(closingTime ? { time: closingTime } : {}),
       value: closingValue,
       reset: !!reset,
       note: "",
       createdAt: new Date().toISOString(),
     };
     if (!existingOnClose) next.readings.push(closing);
-    const o = boundary([...rsBeforeClose, closing], c.start);
+    applyRenewals(next, asOf);
+    refreshEstimates(next, meterId);
+    const openingPoint = shared(m, c.start);
+    const o = boundary(
+      [...rsBeforeClose, closing],
+      c.start,
+      openingPoint.openingTime,
+    );
     if (!o) throw Error("Opening reading is missing.");
-    const rows = [...rsBeforeClose.filter((r) => r.date >= c.start), closing];
+    const rows = [...rsBeforeClose.filter((r) => compare(r, o) >= 0), closing];
     const consumed = consumedBetween(rows, o, closing);
     if (!Array.isArray(m.closedCycles)) m.closedCycles = [];
     m.closedCycles.push({
+      ...endpoint(o, "opening"),
+      ...endpoint(closing, "closing"),
       detailed: true,
       readingCount: rows.length,
       estimatedOpening: o.kind === "estimated",
@@ -664,9 +965,18 @@
       { start: closeDate, day: c.day, target: c.target },
       ...futurePlans,
     ];
-    return validateBackup(next);
+    return validateBackup(next, asOf);
   }
   const api = {
+    nowTime,
+    compare,
+    neighbors,
+    interval,
+    dailyGroups,
+    inPeriod,
+    isOpening,
+    startOf,
+    endOf,
     today,
     validDate,
     days,
@@ -680,11 +990,15 @@
     billBreakdown,
     calculate,
     closeCycle,
+    applyRenewals,
+    refreshEstimates,
     validateReading,
     protectedReading,
+    protection,
     cleanupIds,
     validateTariff,
     validateBackup,
+    validatePhoto,
   };
   if (typeof module !== "undefined") module.exports = api;
   else root.MW = api;

@@ -13,7 +13,15 @@ const ordinal = (n) =>
     ? "th"
     : { 1: "st", 2: "nd", 3: "rd" }[n % 10] || "th");
 function settingsView() {
-  const { tariff: t, reminder, theme, lastBackup } = s.settings;
+  const {
+    tariff: t,
+    reminder,
+    theme,
+    lastBackup,
+    lastCompleteExport,
+    lastDataExport,
+    pendingPhotos,
+  } = s.settings;
   const installed =
     navigator.standalone || matchMedia("(display-mode: standalone)").matches;
   const size = new Blob([JSON.stringify(s)]).size / 1024;
@@ -49,7 +57,10 @@ function settingsView() {
     ${group(
       "Data & backup",
       `<p class="small storage">On this device · ${fmt(size, 1)} KB excluding photos<br>
-      ${lastBackup ? "Last backup · " + dt(lastBackup) : "No backup yet. Export a copy to protect your data."}</p>` +
+      ${lastCompleteExport ? "Complete export · " + dt(lastCompleteExport) : "No recorded complete export"}
+      ${lastDataExport ? "<br>Data-only export · " + dt(lastDataExport) : ""}
+      ${lastBackup && !lastDataExport && !lastCompleteExport ? "<br>Earlier export · " + dt(lastBackup) + " · type unknown" : ""}
+      ${pendingPhotos?.length ? "<br>" + pendingPhotos.length + (pendingPhotos.length === 1 ? " photo needs" : " photos need") + " a complete export" : ""}</p>` +
         option(
           "photo-storage",
           "camera",
@@ -160,7 +171,7 @@ function previewMeter() {
   };
   const end = E.cycles({ plans: [plan] }, date)[0].end;
   $("schedulePreview").textContent =
-    `The current period ends on ${dt(date)}. The new cycle starts that day and renews ${dt(end)}. Later scheduled changes will be replaced.`;
+    `The current period ends on ${dt(date)}. Without a reading that day, the boundary is estimated. The new cycle starts that day and renews ${dt(end)}. Later scheduled changes will be replaced.`;
 }
 async function saveMeter(next) {
   const m = readMeter(),
@@ -168,7 +179,7 @@ async function saveMeter(next) {
     date = $("schedule").value,
     target = Number($("target").value);
   if (!m.name) throw Error("Enter a meter name.");
-  if (target !== c.target) {
+  if (target !== c.target && date !== today()) {
     m.plans = m.plans.map((p) => (p.start >= c.start ? { ...p, target } : p));
   }
   if (date) {
@@ -183,7 +194,14 @@ async function saveMeter(next) {
     )
       return false;
     m.plans = m.plans.filter((p) => p.start < date);
-    m.plans.push({ start: date, day: Number(date.slice(8)), target });
+    m.plans.push({
+      start: date,
+      day: Number(date.slice(8)),
+      target,
+      ...(date > c.start
+        ? { previousTariff: structuredClone(s.settings.tariff) }
+        : {}),
+    });
   }
   next.meters[next.meters.findIndex((item) => item.id === m.id)] = m;
   return true;
@@ -463,7 +481,7 @@ async function reviewPhotos() {
     req.onsuccess = () => {
       const cursor = req.result;
       if (!cursor) return;
-      const bytes = cursor.value.length;
+      const bytes = cursor.value.size ?? cursor.value.length;
       total += bytes;
       if (eligible.has(cursor.key)) available += bytes;
       cursor.continue();
@@ -516,6 +534,7 @@ function previewImport(next, bytes) {
       )}
       ${line("Photos", next.readings.filter((r) => r.photo).length)}
       ${line("File size", sizeLabel(bytes))}
+      ${bytes >= 4 * 1024 * 1024 ? '<p class="small">Photo restores need free device storage and memory. If space is tight, use a lightweight backup. It excludes all photos.</p>' : ""}
       <p class="notice">${s ? "Restoring replaces all readings, photos and preferences on this device." : "This will set up MeterWise."}</p>
       ${auto ? `<label class="checkrow"><input id="restorePolicy" type="checkbox">Resume automatic deletion of closed photos after ${next.settings.photoRetention} months at cycle close. Leave off to keep all photos.</label>` : ""}
       ${s ? '<button class="textbtn" id="protectCurrent">Export current data first</button>' : ""}
@@ -540,7 +559,7 @@ function previewImport(next, bytes) {
         button.disabled = ok.disabled = true;
         try {
           await exportData();
-          button.textContent = "Backup file created";
+          button.textContent = "Download requested · check the file";
         } catch (e) {
           error(e);
         } finally {

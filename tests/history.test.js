@@ -81,6 +81,7 @@ test("resets inside and on a boundary survive two closures without false usage",
       reset: i === 3 || i === 5,
     });
   const first = E.closeCycle(s, "home", "2024-01-01", 1, true);
+  assert.deepEqual(E.closeCycle(s, "home", "2024-01-01", 1), first);
   assert.equal(first.meters[0].closedCycles[0].consumed, 49);
   assert.deepEqual(
     first.readings.filter((r) => r.reset).map((r) => r.id),
@@ -197,4 +198,67 @@ test("December example measures three days after 30 calendar days", () => {
     [15, 3, 31, 5, 155, 135, 27, 1, "At Risk"],
   );
   assert.equal(x.recommended, 135 / 28);
+});
+
+test("a scheduled start with no reading preserves an estimated opening and earlier measurements", () => {
+  const s = sample(),
+    m = s.meters[0];
+  m.plans.push({ start: "2023-12-07", target: 200, day: 7 });
+  const c = E.cycles(m, "2023-12-14")[0];
+  assert.equal(E.calculate(s, m, c, "2023-12-08").consumed, null);
+  assert.equal(E.calculate(s, m, c, "2023-12-14").o.kind, "estimated");
+  const n = E.closeCycle(s, "home", "2024-01-01", 12645);
+  const [partial, manual] = n.meters[0].closedCycles;
+  assert.equal(partial.estimatedClosing, true);
+  assert.equal(partial.consumed, 30);
+  assert.equal(partial.closingValue, manual.openingValue);
+  assert.equal(manual.estimatedOpening, true);
+  assert.equal(manual.consumed, 115);
+  assert.equal(n.readings.length, s.readings.length);
+  assert.deepEqual(E.validateBackup(n), n);
+});
+test("ten years with five meters validates and round-trips shared boundaries", () => {
+  const s = sample();
+  s.meters = [];
+  s.readings = [];
+  for (let i = 0; i < 5; i++) {
+    const id = "m" + i,
+      m = {
+        id,
+        name: id,
+        closedCycles: [],
+        plans: [{ start: "2025-01-01", day: 1, target: 100 }],
+      };
+    s.meters.push(m);
+    for (let j = 0; j <= 120; j++) {
+      const start = E.month("2015-01-01", j);
+      for (let k = 0; k < (j === 120 ? 1 : 10); k++)
+        s.readings.push({
+          meter: id,
+          id: [id, j, k].join("-"),
+          date: start.slice(0, 8) + String(1 + 2 * k).padStart(2, "0"),
+          value: j * 20 + k * 2,
+          note: "reading " + k,
+        });
+      if (j < 120)
+        m.closedCycles.push({
+          start,
+          end: E.month(start, 1),
+          consumed: 20,
+          openingValue: j * 20,
+          closingValue: (j + 1) * 20,
+          target: 100,
+          detailed: true,
+          estimatedOpening: false,
+          readingCount: 11,
+          tariff: E.validateTariff(),
+        });
+    }
+  }
+  const n = E.validateBackup(JSON.parse(JSON.stringify(s)));
+  assert.equal(n.readings.length, 6005);
+  for (const m of n.meters) {
+    assert.equal(m.closedCycles.length, 120);
+    assert.equal(E.calculate(n, m, E.cycles(m)[0]).consumed, 0);
+  }
 });

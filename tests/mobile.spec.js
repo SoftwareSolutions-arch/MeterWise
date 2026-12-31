@@ -103,7 +103,7 @@ test("validate, recover from storage failure, backdate, zero, reset and duplicat
   await seed(p);
   await click(p, "newreading");
   for (const [date, value] of [
-    ["2026-12-06", "120"],
+    ["2026-12-06", "119"],
     ["2026-12-17", "130"],
     ["2026-12-03", "130"],
     ["2026-12-03", "90"],
@@ -158,6 +158,8 @@ test("unified timeline, multiple readings per day, calendar filtering and large 
 }) => {
   await seed(p, 3, 280);
   await btn(p, "History").click();
+  // An overdue cycle stays open until it is actually closed.
+  expect(await p.evaluate(() => visibleRows.length)).toBe(840);
   await expect(p.locator(".entry")).toHaveCount(40);
   await click(p, "more");
   await expect(p.locator(".entry")).toHaveCount(80);

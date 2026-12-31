@@ -390,6 +390,7 @@ label {
     font-size: .875rem
 }
 
+textarea,
 input:not([type=checkbox], [type=radio]),
 select {
     width: 100%;
@@ -611,6 +612,13 @@ dialog h2 {
     min-height: 44px;
 }
 
+.seg button>span:not(.avatar) {
+    max-width: 10rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap
+}
+.pill {flex-shrink: 0}
 .seg button[aria-pressed=true] {
     background: var(--wash, var(--navy));
     border-color: var(--ink, var(--navy));
@@ -1080,7 +1088,8 @@ summary .icon {
     margin-left: 3px
 }
 
-.reading span:last-child {
+.reading>span:last-child {
+    min-width: min(40%, 6rem);
     margin-left: auto;
     text-align: right
 }
@@ -1129,6 +1138,10 @@ summary .icon {
     left: 0
 }
 
+.calendar .boundary i {
+    border-radius: 1px
+}
+
 .calendar i {
     width: 6px;
     height: 6px;
@@ -1165,7 +1178,7 @@ summary .icon {
     border-top: 1px solid var(--line)
 }
 
-.option>span:not(.target),
+.option>span:not(.target,.avatar),
 .option>.identity {
     flex: 1
 }
@@ -1310,7 +1323,7 @@ input[role=switch]:checked::before {
 }
 
 @media(max-height:480px) {
-    body:has(input:focus) .nav {
+    body:has(input:focus, textarea:focus) .nav {
         display: none
     }
 
@@ -1341,7 +1354,7 @@ input[role=switch]:checked::before {
 
 @media(hover:hover) and (pointer:fine) {
 
-    button:not(:disabled):not([aria-pressed=true]):hover,
+    button:where(:not(:disabled, .primary, [aria-pressed=true])):hover,
     summary:hover {
         color: var(--blue)
     }
@@ -1547,6 +1560,22 @@ input[role=switch]:checked::before {
     margin-block: 5px
 }
 
+.analytics .point small,
+.analytics .interval small {
+    color: light-dark(#40536e, #c7d5e9);
+    font-size: .82rem;
+    line-height: 1.45;
+    overflow-wrap: anywhere
+}
+
+.analytics .point+.point {
+    padding-top: 13px
+}
+
+.analytics .point .row {
+    margin-top: 2px
+}
+
 .point strong,
 .interval b {
     color: var(--ink)
@@ -1573,4 +1602,62 @@ input[role=switch]:checked::before {
     .meter-card .metric {
         font-size: .8rem
     }
+}
+/* Local measurement controls and compact per-meter summaries */
+.measurement {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(9.25rem, 100%), 1fr));
+    gap: 10px
+}
+.measurement input:is([type=date],[type=time]) {padding-inline: 6px}
+@media (max-width:375px) {
+    .measurement input:is([type=date],[type=time]) {padding-inline: 4px}
+}
+textarea {font: inherit; color: inherit; resize: vertical}
+#neighbors .row {align-items: start}
+#neighbors strong {text-align: right; flex-shrink: 0; max-width: 46%}
+#delta {grid-template-columns: 1.24fr 1fr 1fr; gap: 6px}
+#delta .metric {font-size: .88rem}
+.latest {border-top: 1px solid var(--line); padding-top: 8px; margin-bottom: 10px}
+.latest .metric {color: var(--text)}
+.latest small {margin-top: 2px}
+.latest > div:first-child {margin-right: -10px}
+.latest > div + div {text-align: right}
+.more > .small {margin-block: 6px}
+.calendar-action {justify-content: start; margin-block: 6px; border-block: 1px solid var(--line)}
+.freshness .textbtn {color: inherit; font-weight: 650; flex-basis: 8rem}
+.freshness p {margin-top: 2px}
+.date-heading {padding-block: 10px 6px; font-size: .82rem; color: var(--muted); font-weight: 600}
+.day-group {border-top: 1px solid var(--line)}
+.daily {width: 100%; gap: 6px; justify-content: start}
+.daily .day-value {margin-left: auto; text-align: right; flex: 0 0 auto; max-width: 46%}
+.daily > .icon {flex: none; transform: rotate(-90deg); margin: 0; color: var(--ink)}
+.daily[aria-expanded=true] > .icon {transform: rotate(90deg)}
+.day-value small:first-of-type,.intraday .reading strong:first-child {color: var(--ink)}
+.intraday {margin-left: 8px; padding-left: 10px; border-left: 2px solid var(--ink)}
+.intraday .reading {padding-block: 6px; font-size: .86rem}
+.day-group .reading > span:nth-child(2) {flex: 1}
+.date-heading:first-child {padding-top: 4px}
+.cycle-row:last-child {border: none}
+.cycle-row .row {flex-wrap: wrap}
+.cycle-row .iconbtn {margin-left: -10px; color: var(--ink)}
+.cycle-row .progress {background: var(--track-bg)}
+#cc-picker select {margin-top: 4px}
+#closePreview {font-weight: 550}
+@media (min-width: 22.4rem) {
+    .paired {display: grid; grid-template-columns: 1fr 1fr; gap: 16px}
+    .paired .cycle-row {border: none; font-size: .85rem}
+    .paired .identity small {display:none}
+    .paired .identity strong {font-size: .94rem}
+    .paired .identity {gap: 6px}
+    .paired .pill {max-width: 100%; padding: 2px 7px}
+    .paired .avatar {width: 25px; height: 25px; font-size: .72rem}
+    .paired .row:first-child {min-height: 54px; align-items: start; flex-direction: column; gap: 4px; margin-bottom: 6px}
+    .paired .cycle-row .row {gap: 4px}
+    .paired .cycle-row .progress {margin-top: 5px}
+}
+@media (max-width: 359px){
+    .daily .avatar {width: 22px; height: 22px}
+    .daily {gap: 4px}
+    .daily .day-value small {font-size: .73rem}
 }

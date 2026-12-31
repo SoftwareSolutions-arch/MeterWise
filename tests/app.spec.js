@@ -173,11 +173,19 @@ test("calendar downloads handle month ends and weekly readings", async ({
 }) => {
   await setup(page);
   await button(page, "Details").click();
-  const monthly = await download(page, "Add cycle reminder (.ics)");
+  await button(page, "Calendar reminders").click();
+  const monthly = await download(
+    page,
+    "Billing cycle reminder Monthly on your renewal day",
+  );
   expect(monthly).toContain("DTSTART;VALUE=DATE:20260228\r\n");
   expect(monthly).toContain("FREQ=MONTHLY;BYMONTHDAY=31,-1;BYSETPOS=1");
   expect(monthly).toContain("Home\\, East");
-  const weekly = await download(page, "Weekly reading (.ics)");
+  await button(page, "Calendar reminders").click();
+  const weekly = await download(
+    page,
+    "Weekly reading reminder Every week starting in seven days",
+  );
   expect(weekly).toContain("DTSTART;VALUE=DATE:20260217\r\nRRULE:FREQ=WEEKLY");
 });
 

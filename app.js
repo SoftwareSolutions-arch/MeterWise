@@ -91,7 +91,9 @@ function toast(msg) {
 }
 function messageFor(e) {
   if (e.name === "QuotaExceededError")
-    return "Storage is full. Export a backup and free up space on your device.";
+    return "Storage is full. Free space or use a lightweight backup without photos. Local data is unchanged.";
+  if (e instanceof RangeError)
+    return "Not enough memory. Try a lightweight backup without photos. Local data is unchanged.";
   if (e instanceof SyntaxError)
     return "Invalid JSON file. Choose a MeterWise backup.";
   if (e instanceof DOMException || e instanceof TypeError)
@@ -156,7 +158,8 @@ async function readPhoto(id) {
   if (!photoIds.has(id)) return null;
   const photo = await readDB("photos", id);
   if (!photo) throw Error("Photo unavailable. Reload MeterWise and try again.");
-  return photo;
+  // Large restores use encoded Blobs so the browser can keep them off heap.
+  return photo instanceof Blob ? photo.text() : photo;
 }
 // Read the revision, state and photo keys from a single consistent snapshot.
 async function loadLocal() {
@@ -174,12 +177,25 @@ async function loadLocal() {
   ]);
   revision = version || 0;
   photoIds = new Set(keys);
-  return state ? E.validateBackup(state) : null;
+  if (!state) return null;
+  const next = E.validateBackup(state);
+  // Earlier releases did not record which kind of export was made.
+  next.settings.pendingPhotos = (next.settings.pendingPhotos ?? keys).filter(
+    (id) => photoIds.has(id),
+  );
+  return next;
 }
 async function commit(
   next,
-  { replace = false, editedId, remove = [], backup = false } = {},
+  {
+    replace = false,
+    editedId,
+    remove = [],
+    backup = false,
+    photoChanged = false,
+  } = {},
 ) {
+  if (next) E.applyRenewals(next);
   const expected = revision;
   const ids = new Set(),
     removed = new Set(remove);
@@ -209,6 +225,18 @@ async function commit(
         }
         if (!replace && next)
           for (const id of photoIds) if (!ids.has(id)) photos.delete(id);
+        if (next) {
+          const pending = new Set(
+            next.settings.pendingPhotos ?? (replace ? ids : photoIds),
+          );
+          if (!replace && !backup) {
+            for (const id of ids) if (!photoIds.has(id)) pending.add(id);
+            if (photoChanged) pending.add(editedId);
+          }
+          next.settings.pendingPhotos = [...pending].filter((id) =>
+            ids.has(id),
+          );
+        }
         app.put(next, "state");
         app.put(expected + 1, "revision");
       } catch (err) {
@@ -341,7 +369,7 @@ function seg(value, action, includeArchived = false) {
         const id = m?.id || "both";
         return `<button class="${m ? "tint" : ""}" ${m ? tone(m) : ""}
         aria-pressed="${value === id}" data-action="${action}" data-id="${id}">
-        ${m ? avatar(m) + label(m) : meterIcons.home + " All meters"}</button>`;
+        ${m ? avatar(m) + "<span>" + label(m) + "</span>" : meterIcons.home + " All meters"}</button>`;
       })
       .join("")}</div>
     ${
@@ -385,8 +413,8 @@ const glyphs = {
 for (const [key, path] of Object.entries(glyphs))
   icons[key] = svg(`<path d="${path}"/>`);
 
-const iconButton = (action, icon, label, id = "") =>
-  `<button type="button" class="iconbtn" data-action="${action}" data-id="${esc(id)}" aria-label="${esc(label)}">${icons[icon]}</button>`;
+const iconButton = (action, icon, label, id = "", date = "") =>
+  `<button type="button" class="iconbtn" data-action="${action}" ${date ? `data-date="${esc(date)}"` : ""} data-id="${esc(id)}" aria-label="${esc(label)}">${icons[icon]}</button>`;
 const line = (label, value) =>
   `<div class="row between"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`;
 const units = (n) => (n == null ? "—" : fmt(n, 5) + " kWh");
@@ -417,14 +445,18 @@ const route = (from = history.state?.from) => ({
   page,
   editorId,
   meter: summary?.m.id,
-  cycle: summary?.closed?.start,
+  cycle: summary?.closed && keyFor(summary.closed),
 });
 function navTo(p, replace = false) {
   $("toast").style.display = "none";
   const previous = page;
+  if (previous === "history") historyScroll = scrollY;
   page = p;
   dirty = false;
-  if (p !== "history") visibleRows = [];
+  if (p !== "history") {
+    visibleRows = [];
+    visibleDays = [];
+  }
   if (p === "history" && previous === "dashboard") historyMode = "0";
   if (p === "add" && !draft) {
     const am = activeMeters();
@@ -439,7 +471,12 @@ function navTo(p, replace = false) {
   else if (previous !== p) history.pushState(route(previous), "");
   displayedRoute = history.state;
   render();
-  scrollTo(0, 0);
+  scrollTo(
+    0,
+    p === "history" && ["add", "summary"].includes(previous)
+      ? historyScroll
+      : 0,
+  );
   $("main").focus({ preventScroll: true });
 }
 // Reuse the original parent entry so Back doesn't open another copy of it.
@@ -479,7 +516,9 @@ function restoreRoute(state = {}) {
   if (p === "tariff" && !s.settings.tariff.enabled) p = "settings";
   if (p === "summary") {
     const m = meter(state.meter);
-    const closed = m?.closedCycles.find((cc) => cc.start === state.cycle);
+    const closed = m?.closedCycles.find(
+      (cc) => keyFor(cc) === state.cycle || cc.start === state.cycle,
+    );
     if (m && (!state.cycle || closed)) summary = { m, closed };
     else p = "history";
   }
@@ -496,6 +535,7 @@ window.addEventListener("popstate", async (event) => {
   restoreRoute(event.state || {});
 });
 function render() {
+  if (s) E.applyRenewals(s);
   const titles = {
     dashboard: "MeterWise",
     settings: "Settings",
@@ -668,11 +708,11 @@ function meterCard(m, x, c, showPeriod) {
       <div class="quick">
         ${metric(x.remaining < 0 ? "Over limit" : outdated(x) ? "Left at reading" : "Remaining", actual ? fmt(Math.abs(x.remaining)) + " kWh" : "—")}
         ${metric("Daily avg", rateLabel(x.avg))}
-        ${metric("Projected", estimate(x.projected))}
+        ${metric("Forecast", estimate(x.projected))}
       </div>
-      <div class="row between wrap small latest">
-        <span>${latest ? dt(latest.date) + " · " + units(latest.value) : "No cycle reading"}${outdated(x) ? ' · <b class="late">' + duration(x.stale) + " ago</b>" : ""}</span>
-        ${tariff?.enabled ? `<b>Est. bill ${esc(fmtMoney(estBill, tariff))}</b>` : ""}
+      <div class="latest split">
+        <div>${metric("Latest reading", latest ? units(latest.value) : "—")}<small>${latest ? when(latest) : "No cycle reading"}</small></div>
+        ${tariff?.enabled ? "<div>" + metric("Estimated bill", esc(fmtMoney(estBill, tariff))) + "</div>" : ""}
       </div>
       ${x.elapsed && outdated(x) ? `<small class="confidence">Based on ${x.elapsed} measured ${x.elapsed === 1 ? "day" : "days"}${x.status === "At Risk" ? " · Forecast " + estimate(x.projected - c.target) + " over target" : ""}</small>` : ""}
       <div class="card-actions">
@@ -680,19 +720,16 @@ function meterCard(m, x, c, showPeriod) {
         <button class="secondary" data-action="details" aria-expanded="false" aria-controls="more-${m.id}">Details ${icons.back}</button>
       </div>
       <div id="more-${m.id}" class="more" hidden>
-        <p class="small">Meter ${String(s.meters.indexOf(m) + 1).padStart(2, "0")} · ${dt(c.start)} – ${dt(c.end)} · ${est ? "Estimated" : "Measured"} usage</p>
+        <p class="small">Meter ${String(s.meters.indexOf(m) + 1).padStart(2, "0")} · ${dt(c.start)} – ${dt(c.end)} · ${!actual ? "Awaiting reading" : est ? "Estimated usage" : "Measured usage"}</p>
         <div class="metrics">
-          ${metric("Opening reading", fmt(x.o?.value, 5) + " kWh")}
-          ${metric("Recent rate", rateLabel(x.recent))}
-          ${metric("Days left", x.daysLeft)}
-          ${outdated(x) || !latest ? "<small>Update this reading for a daily allowance.</small>" : metric("Allowance from " + dt(latest.date), rateLabel(x.recommended))}
-          ${tariff?.enabled ? metric("Projected bill", fmtMoney(projBill, tariff)) : ""}
+          ${metric(x.estimated ? "Estimated opening" : "Opening reading", fmt(x.o?.value, 5) + " kWh")}
+          ${metric("Recent average", rateLabel(x.recent))}
+          ${metric("Days remaining", x.daysLeft)}
+          ${tariff?.enabled ? metric("Projected bill", esc(fmtMoney(projBill, tariff))) : !outdated(x) && latest ? metric("Allowance", rateLabel(x.recommended)) : ""}
         </div>
-        ${lastClosed ? `<p class="small">Last closed ${dt(lastClosed.end)} · ${fmt(lastClosed.consumed)} / ${fmt(lastClosed.target)} kWh · Final reading ${fmt(lastClosed.closingValue)} kWh</p>` : ""}
-        <div class="reminders">
-          <button class="textbtn" data-action="cycle-ics" data-id="${m.id}">Add cycle reminder (.ics)</button>
-          <button class="textbtn" data-action="weekly-ics" data-id="${m.id}">Weekly reading (.ics)</button>
-        </div>
+        ${outdated(x) || !latest ? '<p class="small">Update your reading for today’s allowance.' + (tariff?.enabled && projBill != null ? " The projection uses the last reading." : "") + "</p>" : tariff?.enabled && x.recommended != null ? line("Allowance from " + dt(latest.date), rateLabel(x.recommended)) : ""}
+        ${lastClosed ? `<p class="small">Last closed ${dt(lastClosed.end)} · ${lastClosed.estimatedOpening || lastClosed.estimatedClosing ? "≈ " : ""}${fmt(lastClosed.consumed)} / ${fmt(lastClosed.target)} kWh · ${lastClosed.estimatedClosing ? "Estimated closing" : "Final reading"} ${fmt(lastClosed.closingValue)} kWh</p>` : ""}
+        <button class="textbtn full calendar-action" data-action="reminders" data-id="${m.id}">${icons.calendar} Calendar reminders</button>
         <button class="secondary full" data-action="close-cycle" data-id="${m.id}">Close cycle</button>
       </div>` +
     (x.overdueDays > 0
@@ -735,14 +772,8 @@ function reminders(arr) {
         ? " · updated " + duration(x.stale) + " ago"
         : " · no cycle reading")
     : label + " need updates";
-  return `<section class="notice warn freshness"><div><strong>${esc(title)}</strong>
-    <p>Refresh for a more reliable forecast.</p></div>
-    ${
-      due.length === 1
-        ? `<button class="textbtn" data-action="newreading" data-id="${m.id}">Add reading</button>`
-        : `<details><summary>Update readings</summary>${due.map(({ m, x }) => option("update-meter", "add", m.name, x.last ? duration(x.stale) + " ago" : "No cycle reading", m.id)).join("")}</details>`
-    }
-    </section>`;
+  return `<section class="notice warn freshness"><div><strong>Readings overdue</strong><p>${esc(title)}</p></div>
+    <button class="textbtn" data-action="${due.length === 1 ? "newreading" : "due"}" data-id="${m.id}">Update readings</button></section>`;
 }
 function recs(shown) {
   const arr = shown.filter((a) => a.x.last && !outdated(a.x));
@@ -921,13 +952,13 @@ function dashboard() {
           ${known ? `<b>${fmt((partial / totalTarget) * 100, 1)}%</b>` : "Partial"}</div>
         <div class="progress"><i style="width:${Math.min(100, (partial / totalTarget) * 100)}%"></i></div>
         <div class="quick">
-          ${metric("Left at reading", known ? units(capacity) : "—")}
+          ${metric(arr.some(({ x }) => outdated(x)) ? "Left at reading" : "Remaining", known ? units(capacity) : "—")}
           ${metric("Daily avg", comparable ? rateLabel(sum("avg")) : "—")}
-          ${metric("Projected", comparable ? estimate(sum("projected")) : "—")}
+          ${metric("Forecast", comparable ? estimate(sum("projected")) : "—")}
         </div>
         ${known ? "" : `<p class="small">${possible} of ${am.length} confirmed</p>`}
         <div class="row between wrap small">
-          ${tariff?.enabled && known ? `<strong>Est. bill on recorded usage ${esc(fmtMoney(totalBill, tariff))}</strong>` : ""}
+          ${tariff?.enabled && known ? `<strong>Estimated bill ${esc(fmtMoney(totalBill, tariff))}</strong>` : ""}
           <span>${arr.filter(({ x }) => ["At Risk", "Limit Exceeded"].includes(x.status)).length} at risk</span>
         </div>
         ${same ? "" : '<p class="small">Billing periods differ.</p>'}
@@ -938,10 +969,11 @@ function dashboard() {
     `<div class="meter-grid">${shown.map((a) => meterCard(a.m, a.x, a.c, !same && shown.length > 1)).join("")}</div>` +
     recs(shown) +
     (!sessionStorage.getItem("mw-hide-backup") &&
-    (s.settings.changedSinceBackup ||
+    (s.settings.pendingPhotos?.length ||
+      s.settings.changedSinceBackup ||
       !s.settings.lastBackup ||
       E.days(s.settings.lastBackup, today()) >= 30)
-      ? '<div class="notice">Keep a copy outside this browser.<div class="row between"><button class="textbtn" data-action="backups">Export backup</button><button class="textbtn" data-action="hide-backup">Dismiss</button></div></div>'
+      ? `<div class="notice">${s.settings.pendingPhotos?.length ? "A complete export is needed to include your latest photos." : "Keep a copy outside this browser."}<div class="row between"><button class="textbtn" data-action="backups">Export backup</button><button class="textbtn" data-action="hide-backup">Dismiss</button></div></div>`
       : "") +
     "</div>"
   );
@@ -950,6 +982,7 @@ function blankDraft(id, date = today()) {
   return {
     meter: id,
     date,
+    time: E.nowTime(),
     value: "",
     photo: null,
     note: "",
@@ -957,16 +990,42 @@ function blankDraft(id, date = today()) {
     id: null,
   };
 }
-function interval(prev, current) {
-  if (!prev || current.reset || prev.date >= current.date) return null;
-  const days = E.days(prev.date, current.date);
-  const used = E.consumedBetween([prev, current], prev, current);
-  return { days, used, avg: used / days };
+function timeLabel(time) {
+  if (!time) return "";
+  const [hour, min, sec] = time.split(":");
+  return (
+    (Number(hour) % 12 || 12) +
+    ":" +
+    min +
+    (sec && sec !== "00" ? ":" + sec : "") +
+    (Number(hour) < 12 ? " AM" : " PM")
+  );
 }
+function when(r) {
+  return (
+    dt(r.date) +
+    (r.time ? " · " + timeLabel(r.time).replace(" ", "\u00a0") : "")
+  );
+}
+function elapsedLabel(span) {
+  if (span.seconds == null)
+    return span.days ? duration(span.days) : "Time unknown";
+  const n = span.seconds;
+  return [
+    Math.floor(n / 86400) + "d",
+    (Math.floor(n / 3600) % 24) + "h",
+    (Math.floor(n / 60) % 60) + "m",
+    (n % 60) + "s",
+  ]
+    .filter((x) => !x.startsWith("0"))
+    .join(" ");
+}
+let draftRows = [];
 function addView() {
   const m = meter(draft.meter);
   const locked = draft.id && E.protectedReading(m, draft);
-  const initial = draft.id && (locked || draft.date === m.plans[0].start);
+  const initial = draft.id && (locked || E.isOpening(s, m, draft));
+  draftRows = E.readings(s, m).filter((r) => r.id !== draft.id);
   return `<form id="readingForm" class="stack tint" ${tone(m)}>
     ${
       draft.id
@@ -986,16 +1045,20 @@ function addView() {
       <div id="neighbors" class="small"></div>
       <div><label for="rvalue">Cumulative meter reading</label>
         <div class="suffix"><input id="rvalue" type="number" step="any" min="0" inputmode="decimal"
-          required ${locked ? "readonly" : ""} placeholder="e.g. 12,580.4" value="${esc(draft.value)}" aria-describedby="readHint readError"><span>kWh</span></div>
+          required ${locked ? "readonly" : ""} placeholder="e.g. 12580.4" value="${esc(draft.value)}" aria-describedby="readHint readError"><span>kWh</span></div>
         <span id="readHint" class="hint">${locked ? "Historical reading locked. Only the note and photo can change." : "Enter the total shown on your meter."}</span></div>
-      <div><label for="rdate">Reading date</label>
+      <div class="measurement"><div><label for="rdate">Reading date</label>
         <input id="rdate" type="date" required max="${today()}" min="${locked ? draft.date : active(m).start}" value="${draft.date}" ${initial ? "readonly" : ""}></div>
+      <div><label for="rtime">Reading time</label>
+        <input id="rtime" type="time" step="1" value="${draft.time || ""}" ${locked ? "readonly" : ""} ${draft.time || !draft.id ? "required" : ""}>
+        ${draft.id && !draft.time ? "<small>Time unknown</small>" : ""}</div></div>
+      <div id="orderHint" class="small" hidden></div>
       <div id="readError" class="feedback" role="alert"></div>
       <output id="delta" class="quick"></output>
     </section>
     <section class="card options">
       <details ${draft.note ? "open" : ""}><summary>${icons.note} Note</summary>
-        <input aria-label="Reading note" placeholder="Add a note" maxlength="200" id="rnote" value="${esc(draft.note)}"></details>
+        <textarea aria-label="Reading note" placeholder="Add a note" maxlength="200" id="rnote" rows="2">${esc(draft.note)}</textarea></details>
       <details ${draft.photo ? "open" : ""}><summary>${icons.camera} Meter photo</summary>
         <div class="split">${["camera", "gallery"]
           .map(
@@ -1029,34 +1092,32 @@ function attachment() {
 }
 function updateDelta() {
   captureDraft();
-  const rs = E.readings(s, meter(draft.meter)).filter((r) => r.id !== draft.id);
-  const prev = rs.filter((r) => r.date < draft.date).at(-1);
-  const next = rs.find((r) => r.date > draft.date);
+  const { prev, next, duplicate } = E.neighbors(draftRows, draft);
+  const same = draftRows.filter((r) => r.date === draft.date);
   $("neighbors").innerHTML = draft.date
     ? (prev
-        ? line(
-            "Previous · " +
-              dt(prev.date) +
-              " · " +
-              duration(E.days(prev.date, draft.date)) +
-              " earlier",
-            units(prev.value),
-          )
+        ? line("Previous · " + when(prev), units(prev.value))
         : "Opening reading") +
-      (next ? line("Next · " + dt(next.date), units(next.value)) : "")
+      (next ? line("Next · " + when(next), units(next.value)) : "")
     : "Choose a reading date";
   const reading = { ...draft, value: Number(draft.value) };
+  const uncertain = needsOrderCheck(reading);
+  $("orderHint").hidden = !uncertain;
+  $("orderHint").textContent = uncertain
+    ? "An earlier reading has no time. Confirm the order when saving."
+    : "";
   let message = "";
   try {
     if ($("rvalue").validity.badInput) throw Error("Enter a valid reading.");
+    if ($("rtime").required && !draft.time)
+      throw Error("Choose a reading time.");
     if (
       draft.value ||
       !E.validDate(draft.date) ||
       draft.date > today() ||
-      draft.date < active(meter(draft.meter)).start ||
-      rs.some((r) => r.date === draft.date)
+      duplicate
     )
-      E.validateReading(s, reading, draft.id);
+      E.validateReading(s, reading, draft.id, draftRows);
   } catch (err) {
     message = err.message;
   }
@@ -1064,15 +1125,33 @@ function updateDelta() {
   const valid = !message && draft.value;
   $("rvalue").setAttribute("aria-invalid", String(!!message));
   $("readingForm").querySelector("[type=submit]").disabled = !valid || saving;
-  const x = valid && interval(prev, reading);
-  $("delta").innerHTML = x
-    ? metric("Usage", "+" + units(x.used)) +
-      metric("Interval", x.days + (x.days === 1 ? " day" : " days")) +
-      metric("Average", fmt(x.avg) + " kWh/day")
+  const span = valid && E.interval(prev, reading);
+  $("delta").innerHTML = span
+    ? metric("Since previous", "+" + units(span.used)) +
+      metric("Elapsed", elapsedLabel(span)) +
+      (same.length
+        ? metric("Readings", same.length + 1 + " incl. this")
+        : span.avg != null
+          ? metric("Average", fmt(span.avg) + " kWh/day")
+          : "")
     : "";
 }
-
-function summaryButton(m, start = "") {
+function needsOrderCheck(r) {
+  return (
+    r.time &&
+    draftRows.some((p) => !p.time && p.date === r.date) &&
+    !s.readings.some((p) => p.meter === r.meter && p.date === r.date && p.time)
+  );
+}
+function summaryButton(m, start = "", compact = false) {
+  if (compact)
+    return iconButton(
+      "summary",
+      "more",
+      "Cycle summary & print for " + m.name,
+      m.id,
+      start,
+    );
   return `<button class="textbtn" data-action="summary" data-id="${esc(m.id)}"
     data-date="${start}">Cycle summary &amp; print</button>`;
 }
@@ -1082,24 +1161,30 @@ function summaryView() {
   const x = closed ? null : E.calculate(s, m, cycle);
   const end = closed ? closed.end : x.last?.date;
   const units = closed ? closed.consumed : x.consumed;
-  const avg = closed ? units / E.days(cycle.start, end) : x.avg;
-  const tariff = closed?.tariff || s.settings.tariff;
+  const avg = closed
+    ? cycle.start === end
+      ? null
+      : units / E.days(cycle.start, end)
+    : x.avg;
+  const tariff = closed?.scheduled
+    ? closed.tariff
+    : closed?.tariff || s.settings.tariff;
   const bill = E.billBreakdown(units, tariff);
   const money = (v) => esc(fmtMoney(v, tariff));
   const reading = (v) => (v == null ? "Unavailable" : fmt(v, 5) + " kWh");
   return `<article class="card stack summary tint panel" ${tone(m)}>
     <div><p class="small">MeterWise · ${closed ? "Closed cycle" : "Active cycle to date"}</p>
       ${identity(m)}
-      <p>${dt(cycle.start)} – ${dt(end)}</p></div>
+      <p>${when({ date: cycle.start, time: cycle.openingTime || x?.o?.time })} – ${when({ date: end, time: cycle.closingTime || x?.last?.time })}</p></div>
     <div class="metrics">
-      ${metric("Units consumed", reading(units))}
+      ${metric(closed?.estimatedClosing || closed?.estimatedOpening || x?.estimated ? "Estimated usage" : "Units consumed", reading(units))}
       ${metric("Daily average", avg == null ? "—" : fmt(avg) + " kWh/day")}
       ${metric(x?.estimated || closed?.estimatedOpening ? "Estimated opening" : "Opening reading", reading(closed ? closed.openingValue : x.o?.value))}
-      ${metric(closed ? "Closing reading" : "Latest reading", reading(closed ? closed.closingValue : x.last?.value))}
+      ${metric(closed?.estimatedClosing ? "Estimated closing" : closed ? "Closing reading" : "Latest reading", reading(closed ? closed.closingValue : x.last?.value))}
     </div>
     ${
       bill
-        ? `<h3>Estimated bill · ${closed?.tariff ? "tariff at closure" : "current tariff"}</h3>
+        ? `<h3>Estimated bill · ${closed?.scheduled ? "saved schedule tariff" : closed?.tariff ? "tariff at closure" : "current tariff"}</h3>
       <table><thead><tr><th>Slab (kWh)</th><th>Units</th><th>Rate</th><th>Amount</th></tr></thead>
       <tbody>${bill.rows
         .map(
@@ -1113,7 +1198,7 @@ function summaryView() {
       </tbody><tfoot><tr><th colspan="3">${bill.unpriced ? "Subtotal" : "Total"}</th>
         <th>${money(bill.total)}</th></tr></tfoot></table>
       ${bill.unpriced ? `<p>${fmt(bill.unpriced)} kWh exceed the configured slabs and are excluded.</p>` : ""}`
-        : `<p class="small">${tariff.enabled ? "Insufficient readings for a bill estimate." : "No tariff estimate available for this cycle."}</p>`
+        : `<p class="small">${tariff?.enabled ? "Insufficient readings for a bill estimate." : "No tariff estimate available for this cycle."}</p>`
     }
     <div class="stack summary-actions">
       <button class="primary" data-action="print">Print / Save as PDF</button>
@@ -1125,6 +1210,7 @@ function captureDraft() {
   if ($("rvalue")) {
     draft.value = $("rvalue").value;
     draft.date = $("rdate").value;
+    draft.time = $("rtime").value || undefined;
     draft.note = $("rnote")?.value ?? "";
     if ($("rreset")) draft.reset = $("rreset").checked;
   }
@@ -1227,6 +1313,10 @@ function exportReminder(m, weekly) {
 async function exportData(includePhotos = true) {
   const snapshot = revision;
   const next = structuredClone(s);
+  E.applyRenewals(next);
+  next.settings[includePhotos ? "lastCompleteExport" : "lastDataExport"] =
+    today();
+  if (includePhotos) next.settings.pendingPhotos = [];
   next.settings.lastBackup = today();
   next.settings.changedSinceBackup = false;
   // Build a JSON Blob in bounded batches so the full photo library never
@@ -1234,22 +1324,29 @@ async function exportData(includePhotos = true) {
   const { readings, ...metadata } = next;
   const photoCount = includePhotos ? photoIds.size : 0;
   const header = JSON.stringify({
+    layout: "readings-v1",
     ...metadata,
     photoCount,
     readingCount: readings.length,
   });
-  const chunks = [header.slice(0, -1) + ',"readings":['];
-  for (let i = 0; i < readings.length; i += 64) {
-    const batch = [];
-    for (const r of readings.slice(i, i + 64)) {
-      const photo =
-        includePhotos && photoIds.has(r.id) ? await readPhoto(r.id) : null;
-      batch.push(JSON.stringify({ ...r, photo }));
+  // This remains regular JSON. One reading per line lets the worker
+  // stream larger archives without retaining a second copy of every image.
+  const chunks = [header.slice(0, -1) + ',"readings":[\n'];
+  let batch = "",
+    count = 0;
+  for (const r of readings) {
+    const photo =
+      includePhotos && photoIds.has(r.id) ? await readPhoto(r.id) : null;
+    if (photo) count++;
+    batch += (r === readings[0] ? "" : ",\n") + JSON.stringify({ ...r, photo });
+    if (batch.length >= 1024 * 1024) {
+      chunks.push(new Blob([batch]));
+      batch = "";
     }
-    chunks.push(new Blob([i ? "," : "", batch.join(",")]));
   }
-  chunks.push("]");
-  chunks.push("}");
+  if (count !== photoCount)
+    throw Error("Photo count changed. Reload before exporting.");
+  chunks.push(batch, "\n]}");
   const storedRevision = await readDB("app", "revision");
   if (snapshot !== revision || (storedRevision || 0) !== snapshot)
     throw Error("Data changed. Please export again.");
@@ -1262,8 +1359,8 @@ async function exportData(includePhotos = true) {
   render();
   toast(
     includePhotos
-      ? "Backup file created. Keep it somewhere safe."
-      : "Lightweight backup (without photos) created.",
+      ? "Complete download requested. Check the saved file."
+      : "Data-only download requested. Photos are excluded.",
   );
 }
 function csvExport() {
@@ -1280,6 +1377,17 @@ function csvExport() {
         "Meter reset",
         "Note",
         "Photo attached",
+        "Record type",
+        "Cycle start",
+        "Cycle end",
+        "Cycle target kWh",
+        "Cycle usage kWh",
+        "Opening kWh",
+        "Closing kWh",
+        "Basis",
+        "Local time",
+        "Previous local time",
+        "Closing time",
       ],
     ];
   for (const m of s.meters) {
@@ -1288,11 +1396,9 @@ function csvExport() {
       let p = rs[i - 1],
         name = /^[=+@-]/.test(m.name) ? "'" + m.name : m.name,
         fl = floor(m),
-        interval = p && !r.reset ? E.rounded(r.value - p.value) : "",
-        rate =
-          p && !r.reset
-            ? E.rounded((r.value - p.value) / E.days(p.date, r.date))
-            : "",
+        span = E.interval(p, r),
+        interval = span?.used ?? "",
+        rate = span?.avg != null ? E.rounded(span.avg) : "",
         note = r.note && /^[=+@-]/.test(r.note) ? "'" + r.note : r.note || "";
       rows.push([
         name,
@@ -1305,8 +1411,47 @@ function csvExport() {
         r.reset ? "Yes" : "No",
         note,
         photoIds.has(r.id) ? "Yes" : "No",
+        "Reading",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        r.time || "",
+        p?.time || "",
+        "",
       ]);
     });
+    for (const cc of m.closedCycles)
+      rows.push([
+        /^[=+@-]/.test(m.name) ? "'" + m.name : m.name,
+        floor(m),
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "Cycle",
+        cc.start,
+        cc.end,
+        cc.target,
+        cc.consumed,
+        cc.openingValue,
+        cc.closingValue,
+        cc.estimatedClosing || cc.estimatedOpening
+          ? "Estimated"
+          : cc.detailed
+            ? "Recorded"
+            : "Legacy summary",
+        cc.openingTime || "",
+        "",
+        cc.closingTime || "",
+      ]);
   }
   download(
     rows.map((r) => r.map(q).join(",")).join("\r\n"),
@@ -1315,17 +1460,45 @@ function csvExport() {
   );
   toast("CSV export created.");
 }
+async function readBackup(file) {
+  if (file.size < 4 * 1024 * 1024 || typeof Worker === "undefined")
+    return E.validateBackup(JSON.parse(await file.text()));
+  toast("Large backup. Checking readings and photos…");
+  const failed = () =>
+    Error(
+      "Cannot load this backup. Free memory or use a lightweight backup without photos. Local data is unchanged.",
+    );
+  let worker;
+  try {
+    worker = new Worker("./backup-worker.js?v=10");
+  } catch {
+    throw failed();
+  }
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = ({ data }) =>
+        data.state ? resolve(data.state) : reject(Error(data.error));
+      worker.onerror = worker.onmessageerror = () => reject(failed());
+      worker.postMessage(file);
+    });
+  } finally {
+    worker.terminate();
+  }
+}
 function importData() {
   const input = document.createElement("input");
   input.type = "file";
   input.accept = "application/json,.json";
   input.onchange = async () => {
     try {
-      let f = input.files[0];
+      const f = input.files[0];
       if (!f) return;
-      if (f.size > 100 * 1024 * 1024)
-        toast("Large backup. Checking readings and photos…");
-      const next = E.validateBackup(JSON.parse(await f.text()));
+      const snapshot = revision;
+      const next = await readBackup(f);
+      if (revision !== snapshot || dirty || $("dialog").open)
+        throw Error(
+          "Local data or the current form changed. Select the file again.",
+        );
       if (!(await previewImport(next, f.size))) return;
       await commit(next, { replace: true });
       resetHistory();
@@ -1386,6 +1559,7 @@ function openAddMeterDialog() {
       render();
       toast("Meter added.");
     } catch (err) {
+      $("closePreview").textContent = messageFor(err);
       error(err);
     } finally {
       saving = false;
@@ -1400,7 +1574,7 @@ function openCloseCycleDialog(id) {
   const rs = E.readings(s, m);
 
   const defaultDate = today() > c.start ? today() : c.start;
-  const existingOnDefault = rs.find((r) => r.date === defaultDate);
+  const existingOnDefault = rs.findLast((r) => r.date === defaultDate);
   const d = $("dialog");
   d.setAttribute("aria-labelledby", "dialogTitle");
   d.innerHTML =
@@ -1414,19 +1588,46 @@ function openCloseCycleDialog(id) {
     today() +
     '" value="' +
     esc(defaultDate) +
-    '"></div><div class="field"><label for="cc-val">Closing cumulative reading (kWh)</label><input required type="number" min="0" step="any" inputmode="decimal" id="cc-val" value="' +
+    '"></div><div id="cc-picker"></div><div class="field"><label for="cc-val">Closing cumulative reading (kWh)</label><input required type="number" min="0" step="any" inputmode="decimal" id="cc-val" value="' +
     esc(existingOnDefault?.value ?? "") +
     '" placeholder="e.g. 12580.4"></div><label class="checkrow"><input type="checkbox" id="cc-reset"><span>Meter was replaced or reset to 0</span></label><p class="small">Closing locks the readings and target. Notes and photos stay available. The final reading also opens the next cycle.</p><p id="closePreview" class="notice"></p><div class="row"><button type="button" class="secondary" id="cancelCloseCycle">Cancel</button><button type="submit" class="primary">Close cycle</button></div></form>';
   d.onclose = null;
   $("cancelCloseCycle").onclick = () => d.close();
   $("cc-date").onchange = () => {
     const picked = $("cc-date").value;
-    const match = rs.find((r) => r.date === picked);
+    const choices = rs
+      .filter((r) => r.date === picked && E.inPeriod(r, c, false))
+      .reverse();
+    $("cc-picker").innerHTML = choices.length
+      ? '<label>Closing reading<select id="cc-reading">' +
+        choices
+          .map(
+            (r) =>
+              '<option value="' +
+              esc(r.id) +
+              '">' +
+              (timeLabel(r.time) || "Time unknown") +
+              " · " +
+              units(r.value) +
+              (r.reset ? " · Reset" : "") +
+              "</option>",
+          )
+          .join("") +
+        "</select></label>"
+      : '<label>Closing time (optional)<input type="time" step="1" id="cc-time"></label>';
+    if (choices.length) $("cc-reading").onchange = choose;
+    else $("cc-time").oninput = previewClose;
+    choose();
+  };
+  function choose() {
+    const match = rs.find((r) => r.id === $("cc-reading")?.value);
     $("cc-val").value = match?.value ?? "";
     $("cc-reset").checked = !!match?.reset;
     $("cc-val").readOnly = $("cc-reset").disabled = !!match;
+    $("cc-val").closest(".field").hidden = !!match;
+    $("cc-reset").closest(".checkrow").hidden = !!match;
     previewClose();
-  };
+  }
   function previewClose() {
     const date = $("cc-date").value;
     const val = $("cc-val").value;
@@ -1440,6 +1641,9 @@ function openCloseCycleDialog(id) {
         date,
         Number(val),
         $("cc-reset").checked,
+        today(),
+        $("cc-reading")?.value,
+        $("cc-time")?.value || undefined,
       );
       const cc = next.meters.find((m) => m.id === id).closedCycles.at(-1);
       const count = scheduledCleanup(next).length;
@@ -1450,7 +1654,8 @@ function openCloseCycleDialog(id) {
         units(cc.target) +
         " target · " +
         cc.readingCount +
-        " readings" +
+        " readings retained · New opening " +
+        units(cc.closingValue) +
         (count
           ? ". Your policy will delete " +
             count +
@@ -1461,7 +1666,7 @@ function openCloseCycleDialog(id) {
     }
   }
   $("cc-date").onchange();
-  $("cc-val").onchange = $("cc-reset").onchange = previewClose;
+  $("cc-val").oninput = $("cc-reset").onchange = previewClose;
   $("closeCycleForm").onsubmit = async (e) => {
     e.preventDefault();
     if (saving) return;
@@ -1470,7 +1675,16 @@ function openCloseCycleDialog(id) {
       const closeDate = $("cc-date").value;
       const closingValue = Number($("cc-val").value);
       const reset = !!$("cc-reset").checked;
-      const next = E.closeCycle(s, id, closeDate, closingValue, reset);
+      const next = E.closeCycle(
+        s,
+        id,
+        closeDate,
+        closingValue,
+        reset,
+        today(),
+        $("cc-reading")?.value,
+        $("cc-time")?.value || undefined,
+      );
       const remove = scheduledCleanup(next);
       if (remove.length) next.settings.lastCleanup = today();
       await commit(next, { remove });
@@ -1545,6 +1759,16 @@ async function action(a, id, date, button) {
             ? ".calendar [aria-pressed=true]"
             : '[data-action="' + a + '"][data-id="' + id + '"]';
     document.querySelector(target)?.focus({ preventScroll: a !== "more" });
+  } else if (a === "daily") {
+    const expanded = button.getAttribute("aria-expanded") === "true";
+    if (expanded) openDays.delete(id);
+    else openDays.add(id);
+    button.setAttribute("aria-expanded", String(!expanded));
+    const panel = $(button.getAttribute("aria-controls"));
+    panel.hidden = expanded;
+    panel.innerHTML = expanded
+      ? ""
+      : dayItems(visibleDays.find((g) => g.key === id));
   } else if (a === "reading" || a === "actions") {
     readingSheet(id, a === "reading");
   } else if (a === "preview") {
@@ -1570,7 +1794,8 @@ async function action(a, id, date, button) {
           "export",
           "Lightweight backup",
           "Excludes all photos",
-        ),
+        ) +
+        '<p class="small">Large photo archives need extra memory and storage. Use a lightweight export for readings and notes only. Check your downloads after exporting.</p>',
     );
   } else if (a === "photo-storage") {
     photoStorage();
@@ -1586,11 +1811,42 @@ async function action(a, id, date, button) {
       "Install MeterWise",
       "<p>On Android, choose Install app or Add to home screen in your browser menu. On iPhone, open Safari and choose Share, then Add to Home Screen.</p>",
     );
+  } else if (a === "due") {
+    sheet(
+      "Update readings",
+      activeMeters()
+        .map((m) => {
+          const x = E.calculate(s, m, active(m));
+          if (x.last && !outdated(x)) return "";
+          return `<button class="option tint" ${tone(m)} data-action="update-meter" data-id="${m.id}">${avatar(m)}<span><strong>${esc(m.name)}</strong><small>${x.latestGlobal ? when(x.latestGlobal) : "No reading"}</small></span>${icons.next}</button>`;
+        })
+        .join(""),
+    );
+  } else if (a === "reminders") {
+    sheet(
+      "Calendar reminders",
+      option(
+        "cycle-ics",
+        "calendar",
+        "Billing cycle reminder",
+        "Monthly on your renewal day",
+        id,
+      ) +
+        option(
+          "weekly-ics",
+          "calendar",
+          "Weekly reading reminder",
+          "Every week starting in seven days",
+          id,
+        ) +
+        '<p class="small">Open the downloaded file in your calendar to add the reminder.</p>',
+    );
   } else if (a === "cycle-ics" || a === "weekly-ics") {
+    $("dialog").close();
     exportReminder(meter(id), a === "weekly-ics");
   } else if (a === "summary") {
     const m = meter(id);
-    summary = { m, closed: m.closedCycles.find((cc) => cc.start === date) };
+    summary = { m, closed: m.closedCycles.find((cc) => keyFor(cc) === date) };
     navTo("summary");
   } else if (a === "print") {
     window.print();
@@ -1625,20 +1881,22 @@ async function action(a, id, date, button) {
       render();
     }
   } else if (a === "newreading" || a === "update-meter" || a === "opening") {
+    $("dialog").close();
     draft = blankDraft(id, date || today());
     navTo("add");
   } else if (a === "close-cycle") {
     openCloseCycleDialog(id);
   } else if (a === "edit") {
     const r = s.readings.find((r) => r.id === id);
-    draft = { ...r, photo: await readPhoto(id) };
+    const photo = await readPhoto(id);
+    draft = { ...r, photo, originalPhoto: photo };
     navTo("add");
   } else if (a === "delete") {
     const item = s.readings.find((r) => r.id === id);
     if (
       !item ||
       E.protectedReading(meter(item.meter), item) ||
-      meter(item.meter).plans[0].start === item.date
+      E.isOpening(s, meter(item.meter), item)
     )
       return;
     if (
@@ -1651,6 +1909,7 @@ async function action(a, id, date, button) {
     ) {
       const next = structuredClone(s);
       next.readings = next.readings.filter((r) => r.id !== id);
+      E.refreshEstimates(next, item.meter);
       await commit(E.validateBackup(next));
       render();
       toast("Reading deleted.");
@@ -1661,7 +1920,7 @@ async function action(a, id, date, button) {
     d.setAttribute("aria-labelledby", "dialogTitle");
     d.innerHTML =
       '<h2 id="dialogTitle">Meter photo</h2><p class="small" style="margin-bottom:10px">' +
-      dt(r.date) +
+      when(r) +
       '</p><img class="photo" alt="Meter photo" src="' +
       esc(await readPhoto(id)) +
       '"><button class="secondary full" id="closePhoto" style="margin-top:12px">Close</button>';
@@ -1864,19 +2123,34 @@ function bind() {
         if (!draft.value.trim()) throw Error("Enter a cumulative reading.");
         const m = meter(draft.meter),
           old = draft.id ? s.readings.find((r) => r.id === draft.id) : null;
-        if (old && old.date === m.plans[0].start && draft.date !== old.date)
+        if (old && E.isOpening(s, m, old) && draft.date !== old.date)
           throw Error("The initial opening date cannot be moved.");
         const r = {
           ...(old || { createdAt: new Date().toISOString() }),
           id: draft.id || crypto.randomUUID(),
           meter: draft.meter,
           date: draft.date,
+          time: old && !E.compare(old, draft) ? old.time : draft.time,
+          ...(old ? { updatedAt: new Date().toISOString() } : {}),
           value: Number(draft.value),
           photo: draft.photo,
           note: (draft.note || "").trim(),
           reset: !!draft.reset,
         };
         E.validateReading(s, r, draft.id);
+        if (
+          needsOrderCheck(r) &&
+          !(await confirmBox(
+            "Confirm reading order",
+            "The " +
+              units(draftRows.find((p) => !p.time && p.date === r.date).value) +
+              " reading has no time. Was it recorded before " +
+              timeLabel(r.time) +
+              "? If unsure, check it in History first.",
+            "Yes, save after it",
+          ))
+        )
+          return;
         if (
           r.reset &&
           !old?.reset &&
@@ -1893,10 +2167,20 @@ function bind() {
         next.readings = next.readings.filter((x) => x.id !== r.id);
         next.readings.push(r);
         next.settings.lastMeter = r.meter;
-        await commit(next, { editedId: r.id });
+        // Moving a reset can also invalidate the readings at its old date.
+        E.refreshEstimates(next, r.meter);
+        const photoChanged =
+          !!r.photo && (!old || r.photo !== draft.originalPhoto);
+        await commit(old ? E.validateBackup(next) : next, {
+          editedId: r.id,
+          photoChanged,
+        });
         const wasEdit = !!draft.id;
         draft = null;
-        if (wasEdit) day = month = "";
+        if (wasEdit && historyMode === "1") {
+          day = r.date;
+          month = r.date.slice(0, 7) + "-01";
+        }
         finishPage(
           wasEdit ? "history" : "dashboard",
           wasEdit ? "Reading updated." : "Reading saved. Dashboard updated.",
@@ -1963,8 +2247,11 @@ window.addEventListener("appinstalled", () => {
 });
 if ("serviceWorker" in navigator) {
   let refreshing = false;
-  const upgrading = !!navigator.serviceWorker.controller;
+  let controlled = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
+    // Ignore the first claim, then handle upgrades even in the install tab.
+    const upgrading = controlled;
+    controlled = !!navigator.serviceWorker.controller;
     if (upgrading && !refreshing && !dirty && !saving) {
       refreshing = true;
       location.reload();
