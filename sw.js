@@ -1,10 +1,12 @@
 // Reconstructed local service worker; not the original Sites file.
-const CACHE = "meterwise-local-v5";
+const CACHE = "meterwise-local-v7";
 const FILES = [
   "./",
   "./index.html",
   "./style.css",
   "./engine.js",
+  "./history.js",
+  "./settings.js",
   "./app.js",
   "./manifest.webmanifest",
   "./icon-192.png",
@@ -12,7 +14,13 @@ const FILES = [
   "./icon-maskable.png",
 ];
 self.addEventListener("install", (e) =>
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES))),
+  e.waitUntil(
+    caches
+      .open(CACHE)
+      .then((c) =>
+        c.addAll(FILES.map((file) => new Request(file, { cache: "reload" }))),
+      ),
+  ),
 );
 self.addEventListener("message", (e) => {
   if (e.data && e.data.type === "SKIP_WAITING") self.skipWaiting();
@@ -37,30 +45,15 @@ self.addEventListener("fetch", (e) => {
     new URL(e.request.url).origin !== self.location.origin
   )
     return;
-  if (e.request.mode === "navigate") {
-    e.respondWith(
-      fetch(e.request)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put("./index.html", copy));
-          return res;
-        })
-        .catch(() => caches.match("./index.html")),
-    );
-    return;
-  }
+  // Serve a coherent installed shell, including navigations while an update waits.
+  const url = new URL(e.request.url);
+  const file = FILES.find(
+    (f) => new URL(f, self.registration.scope).pathname === url.pathname,
+  );
+  if (!file) return;
   e.respondWith(
-    caches.match(e.request).then((cached) => {
-      const network = fetch(e.request)
-        .then((res) => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(e.request, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || network;
-    }),
+    caches
+      .open(CACHE)
+      .then(async (cache) => (await cache.match(file)) || fetch(e.request)),
   );
 });

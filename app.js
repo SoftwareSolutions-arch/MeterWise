@@ -20,7 +20,11 @@ const E = MW,
   fmtMoney = (v, tariff) =>
     v === null || v === undefined || !Number.isFinite(v) || !tariff?.enabled
       ? "—"
-      : (tariff.currency || "₹") + fmt(v, 2),
+      : (tariff.currency || "₹") +
+        v.toLocaleString("en-IN", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }),
   dt = (v) =>
     v
       ? new Date(v + "T00:00:00Z").toLocaleDateString("en-IN", {
@@ -85,15 +89,35 @@ function toast(msg) {
   clearTimeout(timer);
   timer = setTimeout(() => ($("toast").style.display = "none"), 4200);
 }
+function messageFor(e) {
+  if (e.name === "QuotaExceededError")
+    return "Storage is full. Export a backup and free up space on your device.";
+  if (e instanceof SyntaxError)
+    return "Invalid JSON file. Choose a MeterWise backup.";
+  if (e instanceof DOMException || e instanceof TypeError)
+    return "Could not complete this action. Check storage and try again.";
+  return e.message || "Unable to save. Try again.";
+}
 function error(e) {
-  toast(e?.message || String(e));
+  const dialog = $("dialog");
+  if (!dialog.open) return toast(messageFor(e));
+  let alert = dialog.querySelector("[role=alert]");
+  if (!alert) {
+    alert = document.createElement("p");
+    alert.role = "alert";
+    alert.className = "feedback";
+    dialog.append(alert);
+  }
+  alert.textContent = messageFor(e);
+  alert.scrollIntoView({ block: "nearest" });
 }
 let photoIds = new Set();
 let revision = 0;
 function openDB() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open("meterwise-local", 2);
-    req.onblocked = () => toast("Close other MeterWise tabs to upgrade storage.");
+    req.onblocked = () =>
+      toast("Close other MeterWise tabs to upgrade storage.");
     req.onupgradeneeded = (event) => {
       const photos = req.result.createObjectStore("photos");
       if (!event.oldVersion) {
@@ -134,26 +158,68 @@ async function readPhoto(id) {
   if (!photo) throw Error("Photo unavailable. Reload MeterWise and try again.");
   return photo;
 }
-async function commit(next, { replace = false, editedId } = {}) {
-  revision++;
-  const ids = new Set();
+// Read the revision, state and photo keys from a single consistent snapshot.
+async function loadLocal() {
+  const tx = db.transaction(["app", "photos"]);
+  const app = tx.objectStore("app");
+  const request = (req) =>
+    new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  const [state, keys, version] = await Promise.all([
+    request(app.get("state")),
+    request(tx.objectStore("photos").getAllKeys()),
+    request(app.get("revision")),
+  ]);
+  revision = version || 0;
+  photoIds = new Set(keys);
+  return state ? E.validateBackup(state) : null;
+}
+async function commit(
+  next,
+  { replace = false, editedId, remove = [], backup = false } = {},
+) {
+  const expected = revision;
+  const ids = new Set(),
+    removed = new Set(remove);
+  if (next && !backup && !replace) next.settings.changedSinceBackup = true;
   await new Promise((resolve, reject) => {
     const tx = db.transaction(["app", "photos"], "readwrite");
-    const photos = tx.objectStore("photos");
-    if (replace || !next) photos.clear();
-    for (const r of next?.readings || []) {
-      if (r.photo) photos.put(r.photo, r.id);
-      if (r.photo || (!replace && r.id !== editedId && photoIds.has(r.id)))
-        ids.add(r.id);
-      delete r.photo;
-    }
-    if (!replace && next) {
-      for (const id of photoIds) if (!ids.has(id)) photos.delete(id);
-    }
-    tx.objectStore("app").put(next, "state");
+    const app = tx.objectStore("app"),
+      photos = tx.objectStore("photos");
+    let failure;
+    const check = app.get("revision");
+    check.onsuccess = () => {
+      try {
+        if ((check.result || 0) !== expected)
+          throw Error("Data changed in another tab. Reload before saving.");
+        if (replace || !next) photos.clear();
+        for (const r of next?.readings || []) {
+          if (r.photo) photos.put(r.photo, r.id);
+          if (
+            r.photo ||
+            (!replace &&
+              r.id !== editedId &&
+              !removed.has(r.id) &&
+              photoIds.has(r.id))
+          )
+            ids.add(r.id);
+          delete r.photo;
+        }
+        if (!replace && next)
+          for (const id of photoIds) if (!ids.has(id)) photos.delete(id);
+        app.put(next, "state");
+        app.put(expected + 1, "revision");
+      } catch (err) {
+        failure = err;
+        tx.abort();
+      }
+    };
     tx.oncomplete = () => resolve();
-    tx.onabort = () => reject(tx.error || Error("Storage failed."));
+    tx.onabort = () => reject(failure || tx.error || Error("Storage failed."));
   });
+  revision = expected + 1;
   photoIds = ids;
   s = next;
   applyTheme(s?.settings?.theme || "auto");
@@ -173,13 +239,16 @@ function confirmBox(title, body, label = "Confirm", danger = false) {
       esc(label) +
       "</button></div>";
     let result = false;
-    d.onclose = () => resolve(result);
+    d.onclose = () => {
+      if (!d.open) resolve(result);
+    };
     $("cancelD").onclick = () => d.close();
     $("okD").onclick = () => {
       result = true;
       d.close();
     };
-    d.showModal();
+    if (!d.open) d.showModal();
+    $("cancelD").focus();
   });
 }
 function active(m) {
@@ -204,133 +273,290 @@ const metric = (label, value) =>
   esc(value) +
   "</div></div>";
 const palette = [
-  ["Blue", 216], ["Violet", 264], ["Teal", 181], ["Rose", 332],
-  ["Indigo", 236], ["Ocean", 197], ["Orchid", 290], ["Slate", 210],
-  ["Berry", 315], ["Turquoise", 172], ["Denim", 207], ["Purple", 277],
-  ["Iris", 248], ["Lagoon", 188], ["Plum", 303], ["Azure", 220],
-  ["Pine", 164], ["Lavender", 257], ["Midnight", 230], ["Ice", 193],
+  ["Blue", 216],
+  ["Violet", 264],
+  ["Teal", 181],
+  ["Rose", 332],
+  ["Indigo", 236],
+  ["Ocean", 197],
+  ["Orchid", 290],
+  ["Slate", 210],
+  ["Berry", 315],
+  ["Turquoise", 172],
+  ["Denim", 207],
+  ["Purple", 277],
+  ["Iris", 248],
+  ["Lagoon", 188],
+  ["Plum", 303],
+  ["Azure", 220],
+  ["Pine", 164],
+  ["Lavender", 257],
+  ["Midnight", 230],
+  ["Ice", 193],
 ];
 const meterIcons = {
   initials: "",
   home: svg('<path d="M3 10 12 3l9 7v11H3zM9 21v-8h6v8"/>'),
-  building: svg('<path d="M5 21V3h14v18M3 21h18M9 7h1m4 0h1m-6 4h1m4 0h1m-6 4h1m4 0h1"/>'),
+  building: svg(
+    '<path d="M5 21V3h14v18M3 21h18M9 7h1m4 0h1m-6 4h1m4 0h1m-6 4h1m4 0h1"/>',
+  ),
   bolt: icons.bolt,
-  shop: svg('<path d="M3 10 5 4h14l2 6M5 12v9h14v-9M3 10q3 5 6 0 3 5 6 0 3 5 6 0M9 21v-5h6v5"/>'),
-  sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>'),
+  shop: svg(
+    '<path d="M3 10 5 4h14l2 6M5 12v9h14v-9M3 10q3 5 6 0 3 5 6 0 3 5 6 0M9 21v-5h6v5"/>',
+  ),
+  sun: svg(
+    '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
+  ),
 };
 function tone(m) {
-  return `style="--h:${palette[m.color][1]};--sat:${m.color === 7 ? 22 : 66}%"`;
+  const hue = palette[m.color][1];
+  const level = hue >= 164 && hue <= 197 ? 25 : 38;
+  return `style="--h:${hue};--sat:${m.color === 7 ? 22 : 66}%;--level:${level}%"`;
 }
 function avatar(m) {
-  const initials = m.name.split(/\s+/).slice(0, 2).map((word) => [...word][0]).join("");
+  const initials = m.name
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((word) => [...word][0])
+    .join("");
   return `<span class="avatar" aria-hidden="true">${meterIcons[m.icon] || esc(initials.toUpperCase())}</span>`;
 }
-function identity(m) {
+function identity(m, compact = false) {
   const index = s.meters.findIndex((item) => item.id === m.id) + 1;
   return `<div class="identity">${avatar(m)}<div><strong>${esc(m.name)}</strong>
-    <small>${esc(m.floor ? m.floor + " · " : "")}Meter ${String(index).padStart(2, "0")}${m.archived ? " · Archived" : ""}</small></div></div>`;
-}
-function appearance(m) {
-  return `<div class="split field">
-    <div><label for="color-${m.id}">Meter color</label><select id="color-${m.id}">
-      ${palette.map(([name], i) => `<option value="${i}" ${i === m.color ? "selected" : ""}>${name}</option>`).join("")}
-    </select></div>
-    <div><label for="icon-${m.id}">Meter icon</label><select id="icon-${m.id}">
-      ${Object.keys(meterIcons).map((key) => `<option value="${key}" ${key === m.icon ? "selected" : ""}>${key[0].toUpperCase() + key.slice(1)}</option>`).join("")}
-    </select></div></div>`;
+    <small>${compact && m.floor ? esc(m.floor) : `${esc(m.floor ? m.floor + " · " : "")}Meter&nbsp;${String(index).padStart(2, "0")}`}${m.archived ? " · Archived" : ""}</small></div></div>`;
 }
 function seg(value, action, includeArchived = false) {
   const list = includeArchived ? s.meters : activeMeters();
   if (list.length <= 1) return "";
   const label = (m) => {
-    const duplicate = list.some((other) => other !== m && other.name === m.name);
+    const duplicate = list.some(
+      (other) => other !== m && other.name === m.name,
+    );
     return esc(m.name) + (duplicate ? " · " + (s.meters.indexOf(m) + 1) : "");
   };
   return `<div class="seg" role="group" aria-label="Meter filter">
-    ${[null, ...list].map((m) => {
-      const id = m?.id || "both";
-      return `<button class="${m ? "tint" : ""}" ${m ? tone(m) : ""}
+    ${[null, ...list]
+      .map((m) => {
+        const id = m?.id || "both";
+        return `<button class="${m ? "tint" : ""}" ${m ? tone(m) : ""}
         aria-pressed="${value === id}" data-action="${action}" data-id="${id}">
         ${m ? avatar(m) + label(m) : meterIcons.home + " All meters"}</button>`;
-    }).join("")}</div>
-    ${list.length > 4 ? `<select id="meterJump" aria-label="Jump to meter">
+      })
+      .join("")}</div>
+    ${
+      list.length > 4
+        ? `<select id="meterJump" aria-label="Jump to meter">
       <option value="both">All meters</option>
-      ${list.map((m) => `<option value="${m.id}" ${value === m.id ? "selected" : ""}>
-        ${s.meters.indexOf(m) + 1} · ${esc(m.name)} ${esc(m.floor)}</option>`).join("")}
-    </select>` : ""}`;
+      ${list
+        .map(
+          (m) => `<option value="${m.id}" ${value === m.id ? "selected" : ""}>
+        ${s.meters.indexOf(m) + 1} · ${esc(m.name)} ${esc(m.floor)}</option>`,
+        )
+        .join("")}
+    </select>`
+        : ""
+    }`;
 }
-function navTo(p) {
-  const pageBeforeAdd = page;
+const glyphs = {
+  calendar: "M4 5h16v16H4zM8 3v4m8-4v4M4 10h16M8 14h2m4 0h2m-8 3h2",
+  export: "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
+  import: "M12 16V4m-5 5 5-5 5 5M4 15v5h16v-5",
+  more: "M12 5v.5M12 12v.5M12 19v.5",
+  note: "M5 3h14v12l-6 6H5zM13 21v-6h6M9 8h6M9 12h3",
+  edit: "M4 16 16 4l4 4L8 20H4zM13 7l4 4",
+  trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+  archive: "M3 4h18v5H3zM5 9v11h14V9m-9 4h4",
+  check: "m5 12 4 4L19 6",
+  info: "M12 21a9 9 0 1 1 0-18 9 9 0 1 1 0 18M12 11v5m0-9v.4",
+  warn: "M12 3 2 21h20zM12 10v4m0 3v.2",
+  bell: "M5 17h14l-1-4v-3a6 6 0 0 0-12 0v3zM10 20q2 2 4 0M12 2v2",
+  palette:
+    "M12 21a9 9 0 1 1 9-9q0 3-4 3h-3q-2 0-1 3t-1 3M8 9v.5M12 7v.5m4 1.5v.5",
+  next: "m9 6 6 6-6 6",
+  list: "M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11",
+  bill: "M5 3h14v18l-4-2-3 2-3-2-4 2zM9 8h6m-6 4h4",
+  backup: "M4 5q8-4 16 0v14q-8 4-16 0zM4 5q8 4 16 0M4 12q8 4 16 0",
+  phone: "M6 2h12v20H6zM11 18h2",
+  moon: "M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11z",
+  chart: "M4 20V9m7 11V4m7 16v-7",
+  close: "M6 6l12 12M6 18 18 6",
+};
+for (const [key, path] of Object.entries(glyphs))
+  icons[key] = svg(`<path d="${path}"/>`);
+
+const iconButton = (action, icon, label, id = "") =>
+  `<button type="button" class="iconbtn" data-action="${action}" data-id="${esc(id)}" aria-label="${esc(label)}">${icons[icon]}</button>`;
+const line = (label, value) =>
+  `<div class="row between"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`;
+const units = (n) => (n == null ? "—" : fmt(n, 5) + " kWh");
+const estimate = (n) => (n == null ? "—" : fmt(n) + " kWh");
+function sheet(title, content) {
+  const d = $("dialog");
+  d.onclose = null;
+  d.setAttribute("aria-labelledby", "dialogTitle");
+  d.innerHTML = `<div class="row between"><h2 id="dialogTitle">${esc(title)}</h2>
+    ${iconButton("dismiss", "close", "Close")}</div>${content}`;
+  if (!d.open) d.showModal();
+  d.scrollTop = 0;
+  return d;
+}
+
+let editorId = "",
+  dirty = false;
+const destinations = ["dashboard", "add", "history"];
+const parentPage = {
+  settings: "dashboard",
+  summary: "history",
+  editor: "settings",
+  tariff: "settings",
+};
+let displayedRoute;
+const route = (from = history.state?.from) => ({
+  from,
+  page,
+  editorId,
+  meter: summary?.m.id,
+  cycle: summary?.closed?.start,
+});
+function navTo(p, replace = false) {
+  $("toast").style.display = "none";
+  const previous = page;
   page = p;
+  dirty = false;
+  if (p !== "history") visibleRows = [];
+  if (p === "history" && previous === "dashboard") historyMode = "0";
   if (p === "add" && !draft) {
     const am = activeMeters();
-    const preferred = pageBeforeAdd === "history" ? hf : selected;
-    const defaultMeter = am.find((m) => m.id === preferred)?.id ||
-      am.find((m) => m.id === s.settings.lastMeter)?.id || am[0].id;
-    draft = {
-      meter: defaultMeter,
-      date: today(),
-      value: "",
-      photo: null,
-      note: "",
-      reset: false,
-      id: null,
-    };
+    const preferred = previous === "history" ? hf : selected;
+    const id =
+      am.find((m) => m.id === preferred)?.id ||
+      am.find((m) => m.id === s.settings.lastMeter)?.id ||
+      am[0].id;
+    draft = blankDraft(id);
   }
+  if (replace) history.replaceState(route(), "");
+  else if (previous !== p) history.pushState(route(previous), "");
+  displayedRoute = history.state;
   render();
   scrollTo(0, 0);
-  $("main")?.focus({ preventScroll: true });
+  $("main").focus({ preventScroll: true });
 }
+// Reuse the original parent entry so Back doesn't open another copy of it.
+function finishPage(destination, notice) {
+  dirty = false;
+  if (history.state?.from === destination) {
+    if (notice)
+      window.addEventListener("popstate", () => toast(notice), { once: true });
+    history.back();
+  } else {
+    navTo(destination, true);
+    if (notice) toast(notice);
+  }
+}
+async function mayLeave() {
+  return (
+    !dirty ||
+    confirmBox(
+      "Discard changes?",
+      "Unsaved changes will be lost.",
+      "Discard",
+      true,
+    )
+  );
+}
+window.addEventListener("beforeunload", (e) => {
+  if (dirty) {
+    e.preventDefault();
+    e.returnValue = true;
+  }
+});
+function restoreRoute(state = {}) {
+  draft = null;
+  editorId = state.editorId;
+  let p = state.page || "dashboard";
+  if (p === "editor" && !meter(editorId)) p = "settings";
+  if (p === "tariff" && !s.settings.tariff.enabled) p = "settings";
+  if (p === "summary") {
+    const m = meter(state.meter);
+    const closed = m?.closedCycles.find((cc) => cc.start === state.cycle);
+    if (m && (!state.cycle || closed)) summary = { m, closed };
+    else p = "history";
+  }
+  navTo(p, true);
+}
+window.addEventListener("popstate", async (event) => {
+  if (!s) return;
+  if ($("dialog").open || saving || (dirty && !(await mayLeave()))) {
+    $("dialog").close();
+    // The browser has already switched entries, but the form is still on screen.
+    history.pushState(displayedRoute, "");
+    return;
+  }
+  restoreRoute(event.state || {});
+});
 function render() {
-  $("header").innerHTML =
-    '<div class="brand">' +
-    (page === "settings"
-      ? '<button class="iconbtn" data-action="go" data-id="dashboard" aria-label="Back">' +
-        icons.back +
-        "</button>"
-      : '<div class="logo">' + icons.bolt + "</div>") +
-    "<div><h1>" +
-    (page === "settings" ? "Settings" : "MeterWise") +
-    "</h1><p>" +
-    (page === "settings"
-      ? "Local data & preferences"
-      : "Household electricity tracker") +
-    "</p></div></div>" +
-    (s && page === "dashboard"
-      ? '<button class="iconbtn" data-action="go" data-id="settings" aria-label="Settings">' +
-        icons.settings +
-        "</button>"
-      : "");
-  $("nav").className = s ? "nav" : "";
-  $("nav").innerHTML = s
-    ? ["dashboard", "add", "history"]
+  const titles = {
+    dashboard: "MeterWise",
+    settings: "Settings",
+    history: "History",
+    add: draft?.id ? "Edit reading" : "Add reading",
+    editor: "Edit meter",
+    tariff: "Electricity tariff",
+    summary: "Cycle summary",
+  };
+  const back =
+    parentPage[page] || (draft?.id && page === "add" ? "history" : "");
+  $("header").innerHTML = `<div class="brand">${
+    back
+      ? iconButton("go", "back", "Back", back)
+      : page === "dashboard"
+        ? `<div class="logo">${icons.bolt}</div>`
+        : ""
+  }
+    <h1>${titles[page]}</h1></div>${
+      !s
+        ? ""
+        : page === "dashboard"
+          ? iconButton("go", "settings", "Settings", "settings")
+          : page === "history"
+            ? iconButton("csv", "export", "Export CSV history")
+            : ""
+    }`;
+  const nav = $("nav");
+  nav.hidden = !s || !destinations.includes(page) || !!back;
+  nav.className = "nav";
+  nav.innerHTML = nav.hidden
+    ? ""
+    : destinations
         .map(
           (p, i) =>
-            '<button data-action="go" data-id="' +
-            p +
-            '" class="' +
-            (page === p ? "active" : "") +
-            '" ' +
-            (page === p ? 'aria-current="page"' : "") +
-            ">" +
-            [icons.dash, icons.add, icons.hist][i] +
-            ["Dashboard", "Add Reading", "History"][i] +
-            "</button>",
+            `<button data-action="go" data-id="${p}" ${page === p ? 'aria-current="page"' : ""}>
+      <span>${[icons.dash, icons.add, icons.hist][i]}</span>${["Dashboard", "Add Reading", "History"][i]}</button>`,
         )
-        .join("")
-    : "";
-  $("main").innerHTML = !s
-    ? setupView()
-    : page === "dashboard"
-      ? dashboard()
-      : page === "add"
-        ? addView()
-        : page === "history"
-          ? historyView()
-          : page === "summary"
-            ? summaryView()
-            : settingsView();
+        .join("");
+  const views = {
+    dashboard,
+    add: addView,
+    history: historyView,
+    settings: settingsView,
+    editor: meterEditor,
+    tariff: tariffEditor,
+    summary: summaryView,
+  };
+  $("main").innerHTML = s ? views[page]() : setupView();
   bind();
+}
+const duration = (n) => n + (n === 1 ? " day" : " days");
+const rateLabel = (n) => (n == null ? "—" : fmt(n) + " kWh/day");
+const outdated = (x) => x.stale > s.settings.reminder;
+function cycleContext(c) {
+  const elapsed = E.days(c.start, today()),
+    left = E.days(today(), c.end);
+  return `<div class="cycle-context"><div class="row between wrap">
+    <span>${icons.calendar} ${dt(c.start)} – ${dt(c.end)}</span>
+    <span>${duration(elapsed)} elapsed · ${duration(Math.abs(left))} ${left < 0 ? "overdue" : "left"}</span></div>
+    <progress aria-label="Billing cycle elapsed" max="${E.days(c.start, c.end)}" value="${elapsed}"></progress></div>`;
 }
 function initSetupDraft() {
   if (!setupDraft)
@@ -373,7 +599,7 @@ function setupView() {
         (m, i) =>
           `<section class="card panel tint" ${tone({ color: i })}><div class="row between"><h2>Meter ` +
           (i + 1) +
-          '</h2>' +
+          "</h2>" +
           (setupDraft.length > 1
             ? '<button type="button" class="textbtn danger-text" data-action="setup-remove" data-id="' +
               i +
@@ -418,48 +644,48 @@ function setupView() {
       ? '<button type="button" class="secondary full" data-action="setup-add">+ Add another meter</button>'
       : "") +
     '<button class="primary full" type="submit">Start tracking</button></div></form><section class="card"><h3>Already have a backup?</h3><p class="small" style="margin:6px 0 10px">Restore your saved readings from a MeterWise JSON file.</p><button class="secondary full" data-action="import">Import backup</button></section><div class="notice">Readings and photos stay on this device. Export regular backups to protect them if browser storage is cleared.</div>' +
-    installCard() +
     "</div>"
   );
 }
-function meterCard(m, x, c) {
+function meterCard(m, x, c, showPeriod) {
   const est = x.estimated && x.consumed !== null,
     actual = x.consumed !== null,
-    latest = x.latestGlobal,
+    latest = x.last,
     tariff = s.settings.tariff,
-    fl = floor(m),
     estBill = tariff?.enabled ? E.estimateBill(x.consumed, tariff) : null,
     projBill = tariff?.enabled ? E.estimateBill(x.projected, tariff) : null,
     lastClosed = m.closedCycles?.at(-1);
-  const pct = actual ? x.consumed / c.target * 100 : 0;
+  const pct = actual ? (x.consumed / c.target) * 100 : 0;
   return (
     `<article class="card tint panel meter-card" ${tone(m)}>
-      <div class="row between">${identity(m)}${pill(x.status)}</div>
+      <div class="row between">${identity(m, true)}${pill(x.status)}</div>
+      ${showPeriod ? cycleContext(c) : ""}
       <div class="row between usage">
         <div class="value">${est ? "≈ " : ""}${fmt(x.consumed)} <sub>/ ${fmt(c.target)} kWh</sub></div>
         <b>${actual ? fmt(pct, 1) + "%" : "—"}</b>
       </div>
       <div class="progress"><i style="width:${Math.min(100, pct)}%"></i></div>
       <div class="quick">
-        ${metric(x.remaining < 0 ? "Over limit" : "Remaining", actual ? fmt(Math.abs(x.remaining)) + " kWh" : "—")}
-        ${metric("Daily avg", x.avg === null ? "—" : fmt(x.avg) + " kWh")}
-        ${metric(x.overdueDays ? "Overdue" : "Days left", (x.overdueDays || x.daysLeft) + " d")}
+        ${metric(x.remaining < 0 ? "Over limit" : outdated(x) ? "Left at reading" : "Remaining", actual ? fmt(Math.abs(x.remaining)) + " kWh" : "—")}
+        ${metric("Daily avg", rateLabel(x.avg))}
+        ${metric("Projected", estimate(x.projected))}
       </div>
       <div class="row between wrap small latest">
-        <span>Last ${dt(latest?.date)} · ${fmt(latest?.value, 5)} kWh</span>
-        ${tariff?.enabled ? `<b>Est. ${esc(fmtMoney(estBill, tariff))}</b>` : ""}
+        <span>${latest ? dt(latest.date) + " · " + units(latest.value) : "No cycle reading"}${outdated(x) ? ' · <b class="late">' + duration(x.stale) + " ago</b>" : ""}</span>
+        ${tariff?.enabled ? `<b>Est. bill ${esc(fmtMoney(estBill, tariff))}</b>` : ""}
       </div>
+      ${x.elapsed && outdated(x) ? `<small class="confidence">Based on ${x.elapsed} measured ${x.elapsed === 1 ? "day" : "days"}${x.status === "At Risk" ? " · Forecast " + estimate(x.projected - c.target) + " over target" : ""}</small>` : ""}
       <div class="card-actions">
         <button class="primary accent" data-action="newreading" data-id="${m.id}">${icons.add} Add reading</button>
         <button class="secondary" data-action="details" aria-expanded="false" aria-controls="more-${m.id}">Details ${icons.back}</button>
       </div>
       <div id="more-${m.id}" class="more" hidden>
-        <p class="small">${dt(c.start)} – ${dt(c.end)} · ${est ? "Estimated" : "Measured"} usage</p>
+        <p class="small">Meter ${String(s.meters.indexOf(m) + 1).padStart(2, "0")} · ${dt(c.start)} – ${dt(c.end)} · ${est ? "Estimated" : "Measured"} usage</p>
         <div class="metrics">
           ${metric("Opening reading", fmt(x.o?.value, 5) + " kWh")}
-          ${metric("Recent rate / day", fmt(x.recent) + " kWh")}
-          ${metric("Projected total", fmt(x.projected) + " kWh")}
-          ${metric("Recommended max / day", fmt(x.recommended) + " kWh")}
+          ${metric("Recent rate", rateLabel(x.recent))}
+          ${metric("Days left", x.daysLeft)}
+          ${outdated(x) || !latest ? "<small>Update this reading for a daily allowance.</small>" : metric("Allowance from " + dt(latest.date), rateLabel(x.recommended))}
           ${tariff?.enabled ? metric("Projected bill", fmtMoney(projBill, tariff)) : ""}
         </div>
         ${lastClosed ? `<p class="small">Last closed ${dt(lastClosed.end)} · ${fmt(lastClosed.consumed)} / ${fmt(lastClosed.target)} kWh · Final reading ${fmt(lastClosed.closingValue)} kWh</p>` : ""}
@@ -489,56 +715,96 @@ function meterCard(m, x, c) {
     (!actual
       ? '<p class="small" style="margin-top:10px">Add a reading within this cycle to show consumption.</p>'
       : "") +
-    (x.stale > s.settings.reminder
-      ? '<div class="notice warn" style="margin-top:10px">Latest reading is ' +
-        x.stale +
-        " days old. Add an updated reading.</div>"
-      : "") +
     "</article>"
   );
 }
-function recs(arr) {
-  let out = [];
-  for (const { m, x, c } of arr) {
-    if (x.consumed !== null && x.remaining < 0)
-      out.push(
-        m.name +
-          " has exceeded the target by " +
-          fmt(-x.remaining) +
-          " units. Reduce heavy usage; the cycle target can no longer be met.",
-      );
-    else if (x.projected === null)
-      out.push(
-        "Add a new reading for " + m.name + " to improve forecast accuracy.",
-      );
-    else if (x.projected > c.target) {
-      out.push(
-        m.name +
-          " is projected to exceed the target by " +
-          fmt(x.projected - c.target) +
-          " units" +
-          (x.estimated ? " (estimated opening)." : "."),
-      );
-      if (x.recommended !== null)
-        out.push(
-          "Aim to reduce " +
-            m.name +
-            " from " +
-            fmt(x.avg) +
-            " to " +
-            fmt(x.recommended) +
-            " kWh/day. Review AC runtime and other high-use appliances.",
-        );
-    } else if (x.status === "Caution")
-      out.push(
-        m.name +
-          " is close to the target. Aim for no more than " +
-          fmt(x.recommended) +
-          " kWh/day.",
-      );
-    else if (x.status === "Safe")
-      out.push(m.name + " is on track based on the current forecast.");
+function reminders(arr) {
+  const due = arr.filter(({ x }) => !x.last || outdated(x));
+  if (!due.length) return "";
+  const { m, x } = due[0];
+  const same = due.every((a) => a.x.stale === x.stale);
+  const label =
+    due.length === 1
+      ? m.name
+      : due.length === 2 && arr.length === 2
+        ? "Both meters"
+        : due.length + " meters";
+  const title = same
+    ? label +
+      (x.last
+        ? " · updated " + duration(x.stale) + " ago"
+        : " · no cycle reading")
+    : label + " need updates";
+  return `<section class="notice warn freshness"><div><strong>${esc(title)}</strong>
+    <p>Refresh for a more reliable forecast.</p></div>
+    ${
+      due.length === 1
+        ? `<button class="textbtn" data-action="newreading" data-id="${m.id}">Add reading</button>`
+        : `<details><summary>Update readings</summary>${due.map(({ m, x }) => option("update-meter", "add", m.name, x.last ? duration(x.stale) + " ago" : "No cycle reading", m.id)).join("")}</details>`
+    }
+    </section>`;
+}
+function recs(shown) {
+  const arr = shown.filter((a) => a.x.last && !outdated(a.x));
+  const out = [],
+    groups = new Map();
+  function advice(priority, m, message) {
+    const key = priority + message;
+    if (!groups.has(key)) groups.set(key, { priority, message, names: [] });
+    groups.get(key).names.push(m.name);
   }
+  for (const { m, x, c } of shown) {
+    if (x.remaining < 0)
+      advice(
+        1,
+        m,
+        "Recorded usage exceeds the target by " + units(-x.remaining) + ".",
+      );
+    else if (arr.some((a) => a.m === m)) {
+      if (x.projected === null)
+        advice(0, m, "Add another reading for a forecast.");
+      else if (x.projected > c.target)
+        advice(
+          2,
+          m,
+          "Projected " +
+            estimate(x.projected - c.target) +
+            " over target" +
+            (x.estimated ? " (estimated opening)." : "."),
+        );
+      if (
+        (x.status === "Caution" || x.projected > c.target) &&
+        x.recommended !== null
+      )
+        advice(
+          4,
+          m,
+          "From " +
+            dt(x.last.date) +
+            ", aim for " +
+            rateLabel(x.recommended) +
+            " or less.",
+        );
+    }
+  }
+  function appendAdvice(daily) {
+    for (const g of [...groups.values()].sort(
+      (a, b) => a.priority - b.priority,
+    )) {
+      if ((g.priority === 4) !== daily) continue;
+      const who =
+        g.names.length === 2 && shown.length === 2
+          ? "Both meters"
+          : g.names.join(", ");
+      out.push(
+        who +
+          (g.names.length > 1 && g.priority ? " (each)" : "") +
+          " · " +
+          g.message,
+      );
+    }
+  }
+  appendAdvice(false);
   if (arr.length >= 2) {
     const risk = arr.find(
         (a) => a.x.projected > a.c.target && a.x.remaining >= 0,
@@ -552,8 +818,7 @@ function recs(arr) {
             a.x.remainingFromReading,
         )
         .sort(
-          (a, b) =>
-            b.c.target - b.x.projected - (a.c.target - a.x.projected),
+          (a, b) => b.c.target - b.x.projected - (a.c.target - a.x.projected),
         )[0];
     if (risk && other && risk.x.remainingFromReading) {
       const overlap = Math.max(
@@ -574,36 +839,27 @@ function recs(arr) {
       if (shift > 0.01)
         out.push(
           other.m.name +
-            " has forecast spare capacity. Up to " +
+            " has spare projected capacity. Up to " +
             fmt(shift) +
-            " kWh of future usage could be reduced on " +
+            " kWh could shift from " +
             risk.m.name +
-            " and safely reassigned only via an existing approved electrical arrangement. Never change meter wiring.",
+            " using only existing, correctly rated outlets and circuits.",
         );
     }
   }
+  appendAdvice(true);
+  if (!out.length) return "";
+  const list = (values) =>
+    '<ul class="recommendations">' +
+    values.map((v) => "<li>" + esc(v) + "</li>").join("") +
+    "</ul>";
   return (
-    '<section class="card"><h2>Recommendations</h2><ul class="recommendations">' +
-    out.map((v) => "<li>" + esc(v) + "</li>").join("") +
-    "</ul></section>"
-  );
-}
-function installCard() {
-  if (
-    window.matchMedia("(display-mode: standalone)").matches ||
-    navigator.standalone
-  )
-    return "";
-  return (
-    '<section class="card"><div class="row between"><h3>Install MeterWise</h3><span class="small">' +
-    (offlineReady ? "Offline ready" : "Web app") +
-    '</span></div><p class="install-info" style="margin-top:7px">' +
-    (installPrompt
-      ? "Install for quick access from your home screen."
-      : "Open in your browser. On Android, use the browser menu → Install app or Add to home screen. On iPhone, use Safari → Share → Add to Home Screen.") +
-    "</p>" +
-    (installPrompt
-      ? '<button class="secondary full" style="margin-top:10px" data-action="install">Install app</button>'
+    '<section class="card"><h2>Recommendations</h2>' +
+    list(out.slice(0, 1)) +
+    (out.length > 1
+      ? "<details><summary>View more</summary>" +
+        list(out.slice(1)) +
+        "</details>"
       : "") +
     "</section>"
   );
@@ -643,117 +899,179 @@ function dashboard() {
           0,
         )
       : null;
+  const comparable =
+    known &&
+    same &&
+    arr.every(
+      ({ x }) => x.avg !== null && x.terminal.date === arr[0].x.terminal.date,
+    );
+  const sum = (key) => arr.reduce((total, { x }) => total + x[key], 0);
   return (
     '<div class="stack">' +
     (swWaiting
       ? '<div class="notice">A new version of MeterWise is ready. <button class="textbtn" data-action="sw-update">Reload to update</button></div>'
       : "") +
     seg(selected, "select") +
+    (shown.length === 1 || same ? cycleContext(shown[0].c) : "") +
     (selected === "both" && am.length > 1
       ? `<section class="card hero">
         <div class="row between"><h2>Household overview</h2><span>${am.length} meters</span></div>
+        <small>${known ? "Recorded usage" : "Confirmed usage"} · ${arr.every((a) => a.x.last && a.x.last.date === arr[0].x.last?.date) ? "through " + dt(arr[0].x.last.date) : "different reading dates"}</small>
         <div class="row between"><div class="big">${possible ? fmt(partial) : "—"} <small>/ ${fmt(totalTarget)} kWh</small></div>
-          ${known ? `<b>${fmt(partial / totalTarget * 100, 1)}%</b>` : "Partial"}</div>
-        <div class="progress"><i style="width:${Math.min(100, partial / totalTarget * 100)}%"></i></div>
+          ${known ? `<b>${fmt((partial / totalTarget) * 100, 1)}%</b>` : "Partial"}</div>
+        <div class="progress"><i style="width:${Math.min(100, (partial / totalTarget) * 100)}%"></i></div>
+        <div class="quick">
+          ${metric("Left at reading", known ? units(capacity) : "—")}
+          ${metric("Daily avg", comparable ? rateLabel(sum("avg")) : "—")}
+          ${metric("Projected", comparable ? estimate(sum("projected")) : "—")}
+        </div>
+        ${known ? "" : `<p class="small">${possible} of ${am.length} confirmed</p>`}
         <div class="row between wrap small">
-          <span>${known ? fmt(capacity) + " kWh left across meters" : `${possible} of ${am.length} confirmed`}</span>
-          ${tariff?.enabled && possible ? `<strong>Est. ${esc(fmtMoney(totalBill, tariff))}</strong>` : ""}
+          ${tariff?.enabled && known ? `<strong>Est. bill on recorded usage ${esc(fmtMoney(totalBill, tariff))}</strong>` : ""}
           <span>${arr.filter(({ x }) => ["At Risk", "Limit Exceeded"].includes(x.status)).length} at risk</span>
         </div>
         ${same ? "" : '<p class="small">Billing periods differ.</p>'}
         ${arr.some(({ x }) => x.remaining < 0) ? '<p class="small">Unused units cannot offset another meter’s excess.</p>' : ""}
-      </section>` : "") +
-    `<div class="meter-grid">${shown.map((a) => meterCard(a.m, a.x, a.c)).join("")}</div>` +
-    recs(shown) +
-    (!s.settings.lastBackup || E.days(s.settings.lastBackup, today()) >= 30
-      ? '<div class="notice">Keep a backup of your readings. <button class="textbtn" data-action="export">Export backup</button></div>'
+      </section>`
       : "") +
-    installCard() +
+    reminders(shown) +
+    `<div class="meter-grid">${shown.map((a) => meterCard(a.m, a.x, a.c, !same && shown.length > 1)).join("")}</div>` +
+    recs(shown) +
+    (!sessionStorage.getItem("mw-hide-backup") &&
+    (s.settings.changedSinceBackup ||
+      !s.settings.lastBackup ||
+      E.days(s.settings.lastBackup, today()) >= 30)
+      ? '<div class="notice">Keep a copy outside this browser.<div class="row between"><button class="textbtn" data-action="backups">Export backup</button><button class="textbtn" data-action="hide-backup">Dismiss</button></div></div>'
+      : "") +
     "</div>"
   );
 }
-function neighborsHtml(m, date, ignoreId) {
-  const rs = E.readings(s, m).filter((r) => r.id !== ignoreId),
-    prev = rs.filter((r) => r.date < date).at(-1),
-    next = rs.find((r) => r.date > date),
-    same = rs.find((r) => r.date === date);
-  return (
-    (prev
-      ? "Previous: " + fmt(prev.value, 5) + " kWh · " + dt(prev.date)
-      : "No preceding reading.") +
-    (next
-      ? "<br>Next: " + fmt(next.value, 5) + " kWh · " + dt(next.date)
-      : "") +
-    (same
-      ? "<br>A reading already exists on this date. Edit it in History."
-      : "")
-  );
+function blankDraft(id, date = today()) {
+  return {
+    meter: id,
+    date,
+    value: "",
+    photo: null,
+    note: "",
+    reset: false,
+    id: null,
+  };
+}
+function interval(prev, current) {
+  if (!prev || current.reset || prev.date >= current.date) return null;
+  const days = E.days(prev.date, current.date);
+  const used = E.consumedBetween([prev, current], prev, current);
+  return { days, used, avg: used / days };
 }
 function addView() {
-  const am = activeMeters();
-  if (!draft)
-    draft = {
-      meter: am.some((m) => m.id === s.settings.lastMeter)
-        ? s.settings.lastMeter
-        : am[0]?.id || s.meters[0].id,
-      date: today(),
-      value: "",
-      photo: null,
-      note: "",
-      reset: false,
-      id: null,
-    };
-  const m = meter(draft.meter) || am[0] || s.meters[0],
-    meterList = draft.id ? [m] : am,
-    isInitial = !!(draft.id && draft.date === m.plans[0].start);
-  return (
-    '<div class="stack"><div class="sectionhead"><div><h2>' +
-    (draft.id ? "Edit reading" : "Add meter reading") +
-    `</h2><p>Enter the cumulative kWh shown on your meter.</p></div></div>
-    <form id="readingForm" class="stack tint" ${tone(m)}>
-      <div class="picker" role="group" aria-label="Meter">
-        ${meterList.map((item) => `<button type="button" class="tint" ${tone(item)}
-          aria-pressed="${item.id === m.id}" data-action="pick" data-id="${item.id}">
-          ${identity(item)}${item.id === m.id ? '<span class="chosen">✓ Selected</span>' : ""}
-        </button>`).join("")}
-      </div>
-      <section class="card panel"><div class="field"><label for="rdate">Reading date</label><input id="rdate" type="date" required max="` +
-    today() +
-    '" min="' +
-    m.plans[0].start +
-    '" value="' +
-    esc(draft.date) +
-    '" ' +
-    (isInitial ? "readonly" : "") +
-    '></div><div id="neighbors" class="notice" style="margin-bottom:15px">' +
-    neighborsHtml(m, draft.date, draft.id) +
-    '</div><div class="field"><label for="rvalue">Cumulative meter reading (kWh)</label><input id="rvalue" type="number" step="any" min="0" inputmode="decimal" required placeholder="e.g. 12580.4" value="' +
-    esc(draft.value) +
-    '"><span class="hint">Use the total shown on the meter, not units used since last reading.</span><output id="delta" aria-live="polite"></output></div><div id="resetWrap" class="field"' +
-    (isInitial ? ' style="display:none"' : "") +
-    '><label class="checkrow"><input type="checkbox" id="rreset" ' +
-    (draft.reset ? "checked" : "") +
-    '><span>Meter was replaced or reset to 0</span></label><span class="hint">Allows a lower reading than the previous one and starts a fresh baseline.</span></div><div><label for="rnote">Note <span class="muted" style="font-weight:400">(optional)</span></label><input id="rnote" type="text" maxlength="200" placeholder="e.g. AC serviced, away 4 days" value="' +
-    esc(draft.note || "") +
-    '"></div></section><section class="card"><h3>Meter photo <span class="muted" style="font-weight:400">(optional)</span></h3><p class="small" style="margin:7px 0 12px">Attach a photo for reference. Enter the reading manually.</p><div class="file-buttons"><button type="button" class="secondary" data-action="photo" data-id="camera">' +
-    icons.camera +
-    ' Camera</button><button type="button" class="secondary" data-action="photo" data-id="gallery">' +
-    icons.image +
-    ' Gallery</button></div><input class="hidden-file" id="camera" type="file" accept="image/*" capture="environment"><input class="hidden-file" id="gallery" type="file" accept="image/*">' +
-    (draft.photo
-      ? '<img style="margin-top:12px" class="photo" src="' +
-        esc(draft.photo) +
-        '" alt="Attached meter photo"><button type="button" class="textbtn" data-action="removephoto">Remove photo</button>'
-      : "") +
-    '</section><button type="submit" class="primary full accent">' +
-    (draft.id ? "Save changes" : `Save reading for ${esc(m.name)}`) +
-    "</button>" +
-    (draft.id
-      ? '<button type="button" class="secondary full" data-action="cancel-edit">Cancel edit</button>'
-      : "") +
-    "</form></div>"
-  );
+  const m = meter(draft.meter);
+  const locked = draft.id && E.protectedReading(m, draft);
+  const initial = draft.id && (locked || draft.date === m.plans[0].start);
+  return `<form id="readingForm" class="stack tint" ${tone(m)}>
+    ${
+      draft.id
+        ? identity(m)
+        : `<div class="picker" role="group" aria-label="Meter">
+    ${activeMeters()
+      .map(
+        (item) => `<button type="button" class="tint" ${tone(item)}
+      aria-pressed="${item.id === m.id}" data-action="pick" data-id="${item.id}">
+      ${avatar(item)}<span><strong>${esc(item.name)}</strong><small>${esc(item.floor || "Meter " + (s.meters.indexOf(item) + 1))}</small></span>
+      ${item.id === m.id ? icons.check : ""}
+    </button>`,
+      )
+      .join("")}</div>`
+    }
+    <section class="card stack">
+      <div id="neighbors" class="small"></div>
+      <div><label for="rvalue">Cumulative meter reading</label>
+        <div class="suffix"><input id="rvalue" type="number" step="any" min="0" inputmode="decimal"
+          required ${locked ? "readonly" : ""} placeholder="e.g. 12,580.4" value="${esc(draft.value)}" aria-describedby="readHint readError"><span>kWh</span></div>
+        <span id="readHint" class="hint">${locked ? "Historical reading locked. Only the note and photo can change." : "Enter the total shown on your meter."}</span></div>
+      <div><label for="rdate">Reading date</label>
+        <input id="rdate" type="date" required max="${today()}" min="${locked ? draft.date : active(m).start}" value="${draft.date}" ${initial ? "readonly" : ""}></div>
+      <div id="readError" class="feedback" role="alert"></div>
+      <output id="delta" class="quick"></output>
+    </section>
+    <section class="card options">
+      <details ${draft.note ? "open" : ""}><summary>${icons.note} Note</summary>
+        <input aria-label="Reading note" placeholder="Add a note" maxlength="200" id="rnote" value="${esc(draft.note)}"></details>
+      <details ${draft.photo ? "open" : ""}><summary>${icons.camera} Meter photo</summary>
+        <div class="split">${["camera", "gallery"]
+          .map(
+            (
+              id,
+              i,
+            ) => `<button type="button" class="secondary" data-action="photo" data-id="${id}">
+          ${i ? icons.image : icons.camera} ${i ? "Gallery" : "Camera"}</button>
+          <input hidden type="file" id="${id}" accept="image/*" ${i ? "" : 'capture="environment"'}>`,
+          )
+          .join("")}</div>
+        <div id="attachment" class="row"></div></details>
+      ${
+        initial
+          ? ""
+          : `<details ${draft.reset ? "open" : ""}><summary>${icons.settings} Meter reset or replacement</summary>
+        <label class="checkrow"><input type="checkbox" id="rreset" ${draft.reset ? "checked" : ""}>Start a new baseline</label>
+        <p class="small">Use only after a meter reset or replacement. Usage across the change is excluded.</p></details>`
+      }
+    </section>
+    <button type="submit" class="primary full">${draft.id ? "Save changes" : `Save reading for ${esc(m.name)}`}</button>
+    ${draft.id ? '<button type="button" class="secondary" data-action="go" data-id="history">Cancel edit</button>' : ""}
+  </form>`;
 }
+function attachment() {
+  $("attachment").innerHTML = draft.photo
+    ? `<button type="button" data-action="preview">
+    <img class="thumb" src="${esc(draft.photo)}" alt="Attached meter photo"></button>
+    <button type="button" class="textbtn danger-text" data-action="removephoto">Remove photo</button>`
+    : "";
+}
+function updateDelta() {
+  captureDraft();
+  const rs = E.readings(s, meter(draft.meter)).filter((r) => r.id !== draft.id);
+  const prev = rs.filter((r) => r.date < draft.date).at(-1);
+  const next = rs.find((r) => r.date > draft.date);
+  $("neighbors").innerHTML = draft.date
+    ? (prev
+        ? line(
+            "Previous · " +
+              dt(prev.date) +
+              " · " +
+              duration(E.days(prev.date, draft.date)) +
+              " earlier",
+            units(prev.value),
+          )
+        : "Opening reading") +
+      (next ? line("Next · " + dt(next.date), units(next.value)) : "")
+    : "Choose a reading date";
+  const reading = { ...draft, value: Number(draft.value) };
+  let message = "";
+  try {
+    if ($("rvalue").validity.badInput) throw Error("Enter a valid reading.");
+    if (
+      draft.value ||
+      !E.validDate(draft.date) ||
+      draft.date > today() ||
+      draft.date < active(meter(draft.meter)).start ||
+      rs.some((r) => r.date === draft.date)
+    )
+      E.validateReading(s, reading, draft.id);
+  } catch (err) {
+    message = err.message;
+  }
+  $("readError").textContent = message;
+  const valid = !message && draft.value;
+  $("rvalue").setAttribute("aria-invalid", String(!!message));
+  $("readingForm").querySelector("[type=submit]").disabled = !valid || saving;
+  const x = valid && interval(prev, reading);
+  $("delta").innerHTML = x
+    ? metric("Usage", "+" + units(x.used)) +
+      metric("Interval", x.days + (x.days === 1 ? " day" : " days")) +
+      metric("Average", fmt(x.avg) + " kWh/day")
+    : "";
+}
+
 function summaryButton(m, start = "") {
   return `<button class="textbtn" data-action="summary" data-id="${esc(m.id)}"
     data-date="${start}">Cycle summary &amp; print</button>`;
@@ -765,10 +1083,10 @@ function summaryView() {
   const end = closed ? closed.end : x.last?.date;
   const units = closed ? closed.consumed : x.consumed;
   const avg = closed ? units / E.days(cycle.start, end) : x.avg;
-  const tariff = s.settings.tariff;
+  const tariff = closed?.tariff || s.settings.tariff;
   const bill = E.billBreakdown(units, tariff);
   const money = (v) => esc(fmtMoney(v, tariff));
-  const reading = (v) => v == null ? "Unavailable" : fmt(v, 5) + " kWh";
+  const reading = (v) => (v == null ? "Unavailable" : fmt(v, 5) + " kWh");
   return `<article class="card stack summary tint panel" ${tone(m)}>
     <div><p class="small">MeterWise · ${closed ? "Closed cycle" : "Active cycle to date"}</p>
       ${identity(m)}
@@ -776,394 +1094,40 @@ function summaryView() {
     <div class="metrics">
       ${metric("Units consumed", reading(units))}
       ${metric("Daily average", avg == null ? "—" : fmt(avg) + " kWh/day")}
-      ${metric(x?.estimated ? "Estimated opening" : "Opening reading", reading(closed ? closed.openingValue : x.o?.value))}
+      ${metric(x?.estimated || closed?.estimatedOpening ? "Estimated opening" : "Opening reading", reading(closed ? closed.openingValue : x.o?.value))}
       ${metric(closed ? "Closing reading" : "Latest reading", reading(closed ? closed.closingValue : x.last?.value))}
     </div>
-    ${bill ? `<h3>Estimated bill · current tariff</h3>
+    ${
+      bill
+        ? `<h3>Estimated bill · ${closed?.tariff ? "tariff at closure" : "current tariff"}</h3>
       <table><thead><tr><th>Slab (kWh)</th><th>Units</th><th>Rate</th><th>Amount</th></tr></thead>
-      <tbody>${bill.rows.map((row) => `<tr>
+      <tbody>${bill.rows
+        .map(
+          (row) => `<tr>
         <td>${fmt(row.from)}${row.upTo == null ? "+" : "–" + fmt(row.upTo)}</td>
-        <td>${fmt(row.units, 5)}</td><td>${esc(tariff.currency)}${fmt(row.rate, 5)}</td>
-        <td>${money(row.amount)}</td></tr>`).join("")}
+        <td>${fmt(row.units, 5)}</td><td>${esc(tariff.currency)}${row.rate.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 5 })}</td>
+        <td>${money(row.amount)}</td></tr>`,
+        )
+        .join("")}
         <tr><td colspan="3">Fixed charge</td><td>${money(bill.fixed)}</td></tr>
       </tbody><tfoot><tr><th colspan="3">${bill.unpriced ? "Subtotal" : "Total"}</th>
         <th>${money(bill.total)}</th></tr></tfoot></table>
       ${bill.unpriced ? `<p>${fmt(bill.unpriced)} kWh exceed the configured slabs and are excluded.</p>` : ""}`
-      : `<p class="small">${tariff.enabled ? "Insufficient readings for a bill estimate." : "Enable tariff estimates in Settings to include a bill breakdown."}</p>`}
+        : `<p class="small">${tariff.enabled ? "Insufficient readings for a bill estimate." : "No tariff estimate available for this cycle."}</p>`
+    }
     <div class="stack summary-actions">
       <button class="primary" data-action="print">Print / Save as PDF</button>
       <button class="secondary" data-action="go" data-id="history">Back to history</button>
     </div></article>`;
 }
 
-function compareCycles(groups) {
-  const rows = groups.flatMap(({ m, c }) => {
-    const x = E.calculate(s, m, c);
-    const cycles = [...m.closedCycles].sort((a, b) => a.start.localeCompare(b.start));
-    cycles.push({ ...c, consumed: x.consumed, active: true, estimated: x.estimated });
-    return cycles.map((cycle, i) => ({ m, cycle, previous: cycles[i - 1] }));
-  }).filter(({ cycle }) => cycle.consumed !== null)
-    .sort((a, b) => b.cycle.start.localeCompare(a.cycle.start));
-  if (rows.length < 2) return "";
-  const max = Math.max(...rows.map(({ cycle }) => Math.max(cycle.target, cycle.consumed)));
-  const months = byMonth(rows, (row) => row.cycle.start);
-  return `<section class="card comparison">
-    <h3>Monthly comparison</h3>
-    <p class="small">Usage by cycle start · Select a bar for details</p>
-    ${[...months].map(([month, items], i) => `<details ${i < 2 ? "open" : ""}>
-      <summary>${monthTitle(month)}</summary>
-      <div class="bars">${items.map(({ m, cycle, previous }) => {
-        const diff = previous ? cycle.consumed - previous.consumed : null;
-        return `<details class="bar tint" ${tone(m)}>
-          <summary><span class="row between">${identity(m)}
-            <b>${cycle.estimated ? "≈ " : ""}${fmt(cycle.consumed)} kWh</b></span>
-            <span class="progress"><i style="width:${100 * cycle.consumed / max}%"></i></span>
-          </summary>
-          <p class="small">${dt(cycle.start)} – ${dt(cycle.end)} · ${cycle.active ? "Active" : "Closed"} · Target ${fmt(cycle.target)} kWh</p>
-          <p class="small">${previous ? `${diff > 0 ? "+" : ""}${fmt(diff)} kWh vs previous cycle (${fmt(previous.consumed)} kWh)` : "First recorded cycle"}</p>
-        </details>`;
-      }).join("")}</div>
-    </details>`).join("")}
-  </section>`;
-}
-function byMonth(items, dateOf) {
-  const months = new Map();
-  for (const item of items) {
-    const key = dateOf(item).slice(0, 7);
-    if (!months.has(key)) months.set(key, []);
-    months.get(key).push(item);
-  }
-  return months;
-}
-function monthTitle(month) {
-  return new Date(month + "-01T00:00Z").toLocaleDateString("en-IN", {
-    month: "long", year: "numeric", timeZone: "UTC",
-  });
-}
-function monthReadings(m, intervals, entry) {
-  const months = byMonth(intervals.reverse(), ({ r }) => r.date);
-  return [...months].map(([key, items], i) => {
-    const start = new Date(key + "-01T00:00Z");
-    const count = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)).getUTCDate();
-    const days = new Set(items.map(({ r }) => r.date));
-    return `<details class="month" ${i ? "" : "open"}>
-      <summary>${monthTitle(key)} · ${items.length} ${items.length === 1 ? "reading" : "readings"}</summary>
-      <div class="calendar">
-        ${"SMTWTFS".split("").map((d) => `<small>${d}</small>`).join("")}
-        ${Array.from({ length: count }, (_, j) => {
-          const date = key + "-" + String(j + 1).padStart(2, "0");
-          const offset = j ? "" : `style="grid-column:${start.getUTCDay() + 1}"`;
-          return days.has(date)
-            ? `<button ${offset} data-action="jump" data-id="${m.id}" data-date="${date}" aria-label="Reading on ${dt(date)}">${j + 1}</button>`
-            : `<span ${offset}>${j + 1}</span>`;
-        }).join("")}
-      </div>
-      ${items.map(entry).join("")}
-    </details>`;
-  }).join("");
-}
-function historyView() {
-  const ms = hf === "both" ? s.meters : s.meters.filter((m) => m.id === hf),
-    tariff = s.settings.tariff,
-    closedSummaries = ms
-      .flatMap((m) =>
-        (m.closedCycles || []).map((cc) => ({ m, cc })),
-      )
-      .sort((a, b) => b.cc.end.localeCompare(a.cc.end)),
-    groups = ms.map((m) => ({ m, c: active(m) }));
-  return (
-    '<div class="stack"><div class="sectionhead"><div><h2>Reading history</h2><p>Active cycle readings & closed cycle totals.</p></div><button class="secondary" data-action="csv">CSV</button></div>' +
-    seg(hf, "histfilter", true) +
-    compareCycles(groups) +
-    (closedSummaries.length
-      ? '<section class="card"><h3>Closed cycles</h3><p class="small">Only final totals and last readings are kept after closing</p>' +
-        [...byMonth(closedSummaries, ({ cc }) => cc.end)]
-          .map(([key, entries], i) => `<details class="month" ${i ? "" : "open"}>
-            <summary>Closed in ${monthTitle(key)}</summary>${entries.map(({ m, cc }) => {
-            const bill = tariff?.enabled
-              ? E.estimateBill(cc.consumed, tariff)
-              : null;
-            return (
-              `<div class="history-entry tint" ${tone(m)}>${identity(m)}<div class="row between"><div><div class="small">` +
-              dt(cc.start) +
-              " – " +
-              dt(cc.end) +
-              '</div><div class="value">' +
-              fmt(cc.consumed) +
-              " / " +
-              fmt(cc.target) +
-              " kWh</div></div>" +
-              pill(cc.consumed > cc.target ? "Limit Exceeded" : "Safe") +
-              '</div><div class="small">Final reading: ' +
-              fmt(cc.closingValue, 5) +
-              " kWh" +
-              (bill !== null ? " · Est. bill: " + esc(fmtMoney(bill, tariff)) : "") +
-              "</div>" + summaryButton(m, cc.start) + "</div>"
-            );
-          }).join("")}</details>`)
-          .join("") +
-        "</section>"
-      : "") +
-    groups
-      .map(({ m, c }) => {
-        const x = E.calculate(s, m, c),
-          rs = E.readings(s, m),
-          here = rs.filter((r) => r.date >= c.start),
-          intervals = here.map((r) => {
-            const p = rs.filter((a) => a.date < r.date).at(-1);
-            const isReset = !!r.reset;
-            return {
-              r,
-              p,
-              isReset,
-              units: p && !isReset ? E.rounded(r.value - p.value) : null,
-              rate:
-                p && !isReset
-                  ? (r.value - p.value) / E.days(p.date, r.date)
-                  : null,
-            };
-          }),
-          bars = intervals.filter((v) => v.units !== null).slice(-10),
-          max = Math.max(1, ...bars.map((v) => v.units)),
-          estBill = tariff?.enabled ? E.estimateBill(x.consumed, tariff) : null;
-        return (
-          `<section class="card meter-history panel tint" ${tone(m)}><div class="row between">${identity(m)}${pill(x.status)}</div>
-          <p class="small">${dt(c.start)} – ${dt(c.end)}</p><div class="rule"></div><div class="metrics">` +
-          metric(
-            x.estimated ? "Estimated usage" : "Recorded usage",
-            fmt(x.consumed) + " / " + fmt(c.target) + " kWh",
-          ) +
-          metric(
-            "Cycle",
-            x.overdueDays > 0
-              ? "Overdue (" + x.overdueDays + "d)"
-              : "Active",
-          ) +
-          (tariff?.enabled && estBill !== null
-            ? metric("Estimated bill", fmtMoney(estBill, tariff))
-            : "") +
-          "</div>" +
-          (bars.length
-            ? '<div class="rule"></div><h3>Recorded interval consumption</h3><p class="small">kWh between actual readings; not daily totals</p><div class="trend">' +
-              bars
-                .map(
-                  (v) =>
-                    '<div class="trendrow"><span>' +
-                    dt(v.r.date).replace(/ \d{4}$/, "") +
-                    '</span><i style="width:' +
-                    Math.max(1, (v.units / max) * 100) +
-                    '%"></i><b>' +
-                    fmt(v.units) +
-                    "</b></div>",
-                )
-                .join("") +
-              "</div>"
-            : "") +
-          summaryButton(m) +
-          '<div class="rule"></div><h3>Readings</h3>' +
-          (!intervals.length
-            ? '<div class="empty">No actual readings in this cycle.</div>'
-            : "") +
-          monthReadings(m, intervals,
-              ({ r, p, isReset, units, rate }) =>
-                `<div class="history-entry" tabindex="-1" id="entry-${m.id}-${r.date}"><div class="row between"><div><div class="small">` +
-                dt(r.date) +
-                (r.date === c.start ? " · Opening" : "") +
-                (isReset ? ' · <span class="badge-reset">Meter reset</span>' : "") +
-                '</div><div class="value">' +
-                fmt(r.value, 5) +
-                " kWh</div></div>" +
-                (photoIds.has(r.id)
-                  ? '<button class="iconbtn" style="width:50px;height:50px;padding:0;border:none" data-action="viewphoto" data-id="' +
-                    esc(r.id) +
-                    '"><img class="thumb" alt="View meter photo"></button>'
-                  : "") +
-                '</div><div class="small">' +
-                (isReset
-                  ? "New meter / reset baseline"
-                  : p
-                    ? "+" +
-                      fmt(units) +
-                      " kWh over " +
-                      E.days(p.date, r.date) +
-                      " days · " +
-                      fmt(rate) +
-                      " kWh/day"
-                    : "Initial reading") +
-                "</div>" +
-                (r.note
-                  ? '<p class="small note-text">' + esc(r.note) + "</p>"
-                  : "") +
-                '<div class="actions"><button class="secondary" data-action="edit" data-id="' +
-                esc(r.id) +
-                '">Edit</button>' +
-                (r.date === m.plans[0].start
-                  ? ""
-                  : '<button class="danger" data-action="delete" data-id="' +
-                    esc(r.id) +
-                    '">Delete</button>') +
-                "</div></div>",
-            ) +
-          "</section>"
-        );
-      })
-      .join("") +
-    "</div>"
-  );
-}
-function settingsView() {
-  const tariff = s.settings.tariff || {
-      enabled: false,
-      currency: "₹",
-      fixedCharge: 0,
-      slabs: [{ upTo: null, rate: 6 }],
-    },
-    amCount = activeMeters().length,
-    approxKB = Math.round(JSON.stringify(s).length / 1024);
-  return (
-    '<div class="stack"><form id="settingsForm" class="stack">' +
-    s.meters
-      .map((m) => {
-        let c = active(m),
-          future = m.plans.filter((p) => p.start > today()).at(-1);
-        return (
-          `<section class="card panel tint" ${tone(m)}><div class="row between"><div id="preview-${m.id}">${identity(m)}</div>` +
-          (m.archived || amCount > 1
-            ? '<button type="button" class="textbtn" data-action="toggle-archive" data-id="' +
-              esc(m.id) +
-              '">' +
-              (m.archived ? "Restore" : "Archive") +
-              "</button>"
-            : '<span class="small">Meter settings</span>') +
-          '</div><div class="rule"></div>' + appearance(m) +
-          '<div class="split field"><div><label for="name-' +
-          esc(m.id) +
-          '">Meter name</label><input required maxlength="60" id="name-' +
-          esc(m.id) +
-          '" value="' +
-          esc(m.name) +
-          '"></div><div><label for="floor-' +
-          esc(m.id) +
-          '">Label / Floor</label><input maxlength="60" id="floor-' +
-          esc(m.id) +
-          '" value="' +
-          esc(floor(m)) +
-          '" placeholder="Optional"></div></div><div class="field"><label for="target-' +
-          esc(m.id) +
-          '">Target for active & future cycles (kWh)</label><input required type="number" min=".01" max="10000000" step="any" inputmode="decimal" id="target-' +
-          esc(m.id) +
-          '" value="' +
-          c.target +
-          '"><span class="hint">Previous cycles retain their targets.</span></div><div class="field"><label>Current billing cycle</label><p class="small">' +
-          dt(c.start) +
-          " – " +
-          dt(c.end) +
-          " · renews on day " +
-          c.day +
-          '</p></div><label for="schedule-' +
-          esc(m.id) +
-          '">Change renewal schedule (optional)</label><input type="date" min="' +
-          today() +
-          '" id="schedule-' +
-          esc(m.id) +
-          '"><span class="hint">Choose a new cycle start from today onward. This ends the preceding cycle on that date.' +
-          (future ? " Scheduled: " + dt(future.start) + "." : "") +
-          "</span>" +
-          (future
-            ? '<button type="button" class="textbtn" data-action="cancel-schedule" data-id="' +
-              esc(m.id) +
-              '">Cancel scheduled change</button>'
-            : "") +
-          "</section>"
-        );
-      })
-      .join("") +
-    (s.meters.length < 20
-      ? '<button type="button" class="secondary full" data-action="add-meter">+ Add new meter</button>'
-      : "") +
-    '<section class="card stack"><h2>Tariff & bill estimation</h2><label class="checkrow"><input type="checkbox" id="tariff-enabled" ' +
-    (tariff.enabled ? "checked" : "") +
-    '><span>Show estimated bill amounts</span></label><div class="split"><div><label for="tariff-currency">Currency symbol</label><input id="tariff-currency" maxlength="6" value="' +
-    esc(tariff.currency || "₹") +
-    '"></div><div><label for="tariff-fixed">Fixed charge / cycle</label><input id="tariff-fixed" type="number" min="0" step="any" inputmode="decimal" value="' +
-    esc(tariff.fixedCharge ?? 0) +
-    '"></div></div><div><label>Unit slabs (kWh)</label><div id="slab-list" class="stack">' +
-    tariff.slabs
-      .map(
-        (sl, idx) =>
-          '<div class="slab-row"><input type="number" min="1" step="any" class="slab-upto" placeholder="Unlimited" value="' +
-          (sl.upTo === null || sl.upTo === undefined ? "" : esc(sl.upTo)) +
-          '" ' +
-          (idx === tariff.slabs.length - 1 ? "" : "required") +
-          ' aria-label="Up to kWh"><input type="number" min="0" step="any" class="slab-rate" required placeholder="Rate / kWh" value="' +
-          esc(sl.rate) +
-          '" aria-label="Rate per kWh">' +
-          (tariff.slabs.length > 1
-            ? '<button type="button" class="iconbtn" data-action="remove-slab" data-id="' +
-              idx +
-              '" aria-label="Remove slab">×</button>'
-            : "") +
-          "</div>",
-      )
-      .join("") +
-    '</div><span class="hint">Leave the last slab\'s upper limit blank for unlimited units.</span>' +
-    (tariff.slabs.length < 10
-      ? '<button type="button" class="textbtn" data-action="add-slab">+ Add slab</button>'
-      : "") +
-    "</div></section>" +
-    '<section class="card stack"><div class="field"><label for="reminder">Reading reminder (days)</label><input required id="reminder" type="number" inputmode="numeric" min="1" max="365" step="1" value="' +
-    s.settings.reminder +
-    '"><span class="hint">Shown when your last reading is older than this interval.</span></div><div><label for="theme">Appearance</label><select id="theme"><option value="auto" ' +
-    ((s.settings.theme || "auto") === "auto" ? "selected" : "") +
-    '>System default</option><option value="light" ' +
-    (s.settings.theme === "light" ? "selected" : "") +
-    '>Light</option><option value="dark" ' +
-    (s.settings.theme === "dark" ? "selected" : "") +
-    '>Dark</option></select></div></section><button type="submit" class="primary full">Save settings</button></form><section class="card stack"><h2>Data & backup</h2><p class="small">Data is stored locally on this device (~' +
-    fmt(approxKB, 0) +
-    " KB excluding photos). It does not sync automatically with other devices.</p><p class=\"small\">Last backup: " +
-    dt(s.settings.lastBackup) +
-    '</p><button class="secondary full" data-action="export">Export JSON backup</button><button class="secondary full" data-action="export-lite">Export JSON (without photos)</button><button class="secondary full" data-action="import">Import JSON backup</button><button class="secondary full" data-action="csv">Export CSV history</button><button class="danger full" data-action="reset">Reset all data</button></section>' +
-    installCard() +
-    "</div>"
-  );
-}
 function captureDraft() {
   if ($("rvalue")) {
     draft.value = $("rvalue").value;
     draft.date = $("rdate").value;
     draft.note = $("rnote")?.value ?? "";
-    draft.reset = !!$("rreset")?.checked;
+    if ($("rreset")) draft.reset = $("rreset").checked;
   }
-}
-function updateAddFormContext() {
-  const m = meter(draft.meter);
-  if (!m) return;
-  const rdate = $("rdate");
-  if (rdate) {
-    rdate.min = m.plans[0].start;
-    if (draft.date < m.plans[0].start) {
-      draft.date = m.plans[0].start;
-      rdate.value = draft.date;
-    }
-  }
-  const nb = $("neighbors");
-  if (nb) nb.innerHTML = neighborsHtml(m, draft.date, draft.id);
-  const rw = $("resetWrap");
-  if (rw) {
-    const isInitial = !!(draft.id && draft.date === m.plans[0].start);
-    rw.style.display = isInitial ? "none" : "";
-  }
-  updateDelta();
-}
-function updateDelta() {
-  captureDraft();
-  const prev = E.readings(s, meter(draft.meter))
-    .filter((r) => r.id !== draft.id && r.date < draft.date).at(-1);
-  const units = Number(draft.value) - prev?.value;
-  $("delta").textContent = !prev || !draft.value || draft.reset ? ""
-    : units < 0 ? "Below the previous reading. Check the value or confirm a reset."
-    : `+${fmt(units, 5)} kWh · ${fmt(units / E.days(prev.date, draft.date))} kWh/day`;
 }
 async function compress(file) {
   if (!file.type.startsWith("image/")) throw Error("Select an image file.");
@@ -1213,65 +1177,88 @@ function exportReminder(m, weekly) {
   }
   const label = weekly ? "Record meter reading" : "Billing cycle renewal";
   const name = m.name.replace(/[\\;,]/g, "\\$&").replace(/\r\n?|\n/g, "\\n");
-  const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z";
+  const stamp =
+    new Date().toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z";
   const lines = [
-    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//MeterWise//Reminders//EN",
-    "BEGIN:VEVENT", "UID:" + crypto.randomUUID() + "@meterwise.local",
-    "DTSTAMP:" + stamp, "DTSTART;VALUE=DATE:" + start.replaceAll("-", ""),
-    "RRULE:" + rule, "SUMMARY:" + label + " - " + name, "TRANSP:TRANSPARENT",
-    "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:PT9H", "DESCRIPTION:" + label,
-    "END:VALARM", "END:VEVENT", "END:VCALENDAR",
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//MeterWise//Reminders//EN",
+    "BEGIN:VEVENT",
+    "UID:" + crypto.randomUUID() + "@meterwise.local",
+    "DTSTAMP:" + stamp,
+    "DTSTART;VALUE=DATE:" + start.replaceAll("-", ""),
+    "RRULE:" + rule,
+    "SUMMARY:" + label + " - " + name,
+    "TRANSP:TRANSPARENT",
+    "BEGIN:VALARM",
+    "ACTION:DISPLAY",
+    "TRIGGER:PT9H",
+    "DESCRIPTION:" + label,
+    "END:VALARM",
+    "END:VEVENT",
+    "END:VCALENDAR",
   ];
   // Fold at 75 octets without splitting a UTF-8 character.
   const encoder = new TextEncoder();
-  const data = lines.map((line) => {
-    let result = "", bytes = 0;
-    for (const ch of line) {
-      const size = encoder.encode(ch).length;
-      if (bytes + size > 75) {
-        result += "\r\n ";
-        bytes = 1;
-      }
-      result += ch;
-      bytes += size;
-    }
-    return result;
-  }).join("\r\n") + "\r\n";
-  download(data, "text/calendar;charset=utf-8", "MeterWise-" + m.id +
-    (weekly ? "-weekly.ics" : "-cycle.ics"));
+  const data =
+    lines
+      .map((line) => {
+        let result = "",
+          bytes = 0;
+        for (const ch of line) {
+          const size = encoder.encode(ch).length;
+          if (bytes + size > 75) {
+            result += "\r\n ";
+            bytes = 1;
+          }
+          result += ch;
+          bytes += size;
+        }
+        return result;
+      })
+      .join("\r\n") + "\r\n";
+  download(
+    data,
+    "text/calendar;charset=utf-8",
+    "MeterWise-" + m.id + (weekly ? "-weekly.ics" : "-cycle.ics"),
+  );
 }
 
 async function exportData(includePhotos = true) {
   const snapshot = revision;
   const next = structuredClone(s);
   next.settings.lastBackup = today();
-  const readings = next.readings.map((r) => ({ ...r, photo: null }));
-  if (includePhotos && photoIds.size) {
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction("photos");
-      const photos = tx.objectStore("photos");
-      for (const r of readings) {
-        if (!photoIds.has(r.id)) continue;
-        const req = photos.get(r.id);
-        req.onsuccess = () => {
-          if (!req.result) tx.abort();
-          else r.photo = req.result;
-        };
-      }
-      tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error || Error("Photo unavailable. Reload and try again."));
-    });
+  next.settings.changedSinceBackup = false;
+  // Build a JSON Blob in bounded batches so the full photo library never
+  // has to coexist in a single JS object or string.
+  const { readings, ...metadata } = next;
+  const photoCount = includePhotos ? photoIds.size : 0;
+  const header = JSON.stringify({
+    ...metadata,
+    photoCount,
+    readingCount: readings.length,
+  });
+  const chunks = [header.slice(0, -1) + ',"readings":['];
+  for (let i = 0; i < readings.length; i += 64) {
+    const batch = [];
+    for (const r of readings.slice(i, i + 64)) {
+      const photo =
+        includePhotos && photoIds.has(r.id) ? await readPhoto(r.id) : null;
+      batch.push(JSON.stringify({ ...r, photo }));
+    }
+    chunks.push(new Blob([i ? "," : "", batch.join(",")]));
   }
-  if (snapshot !== revision) throw Error("Data changed. Please export again.");
+  chunks.push("]");
+  chunks.push("}");
+  const storedRevision = await readDB("app", "revision");
+  if (snapshot !== revision || (storedRevision || 0) !== snapshot)
+    throw Error("Data changed. Please export again.");
   download(
-    JSON.stringify({ ...next, readings }, null, 2),
+    new Blob(chunks, { type: "application/json" }),
     "application/json",
-    "MeterWise-backup-" +
-      (includePhotos ? "" : "lite-") +
-      today() +
-      ".json",
+    "MeterWise-backup-" + (includePhotos ? "" : "lite-") + today() + ".json",
   );
-  await commit(next);
+  await commit(next, { backup: true });
   render();
   toast(
     includePhotos
@@ -1336,25 +1323,13 @@ function importData() {
     try {
       let f = input.files[0];
       if (!f) return;
-      if (f.size > 100 * 1024 * 1024) throw Error("Backup file is too large.");
+      if (f.size > 100 * 1024 * 1024)
+        toast("Large backup. Checking readings and photos…");
       const next = E.validateBackup(JSON.parse(await f.text()));
-      if (
-        !(await confirmBox(
-          "Restore backup?",
-          "Restore " +
-            next.readings.length +
-            " readings and " +
-            next.meters.length +
-            " meter configuration(s). " +
-            (s
-              ? "This replaces all existing MeterWise data."
-              : "This will set up MeterWise."),
-          "Restore",
-          !!s,
-        ))
-      )
-        return;
+      if (!(await previewImport(next, f.size))) return;
       await commit(next, { replace: true });
+      resetHistory();
+      history.replaceState({ page: "dashboard" }, "");
       page = "dashboard";
       draft = null;
       setupDraft = null;
@@ -1380,6 +1355,8 @@ function openAddMeterDialog() {
   $("cancelAddMeter").onclick = () => d.close();
   $("addMeterForm").onsubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
+    saving = true;
     try {
       const name = $("nm-name").value.trim(),
         fl = $("nm-floor").value.trim(),
@@ -1410,6 +1387,8 @@ function openAddMeterDialog() {
       toast("Meter added.");
     } catch (err) {
       error(err);
+    } finally {
+      saving = false;
     }
   };
   d.showModal();
@@ -1419,7 +1398,7 @@ function openCloseCycleDialog(id) {
   if (!m) return;
   const c = active(m);
   const rs = E.readings(s, m);
-  const latest = rs.at(-1);
+
   const defaultDate = today() > c.start ? today() : c.start;
   const existingOnDefault = rs.find((r) => r.date === defaultDate);
   const d = $("dialog");
@@ -1436,28 +1415,73 @@ function openCloseCycleDialog(id) {
     '" value="' +
     esc(defaultDate) +
     '"></div><div class="field"><label for="cc-val">Closing cumulative reading (kWh)</label><input required type="number" min="0" step="any" inputmode="decimal" id="cc-val" value="' +
-    esc(existingOnDefault?.value ?? latest?.value ?? "") +
-    '" placeholder="e.g. 12580.4"></div><label class="checkrow"><input type="checkbox" id="cc-reset"><span>Meter was replaced or reset to 0</span></label><p class="small">Closing saves the cycle total and final reading for comparison, removes intermediate readings, and starts the next cycle from this date.</p><div class="row"><button type="button" class="secondary" id="cancelCloseCycle">Cancel</button><button type="submit" class="primary">Close cycle</button></div></form>';
+    esc(existingOnDefault?.value ?? "") +
+    '" placeholder="e.g. 12580.4"></div><label class="checkrow"><input type="checkbox" id="cc-reset"><span>Meter was replaced or reset to 0</span></label><p class="small">Closing locks the readings and target. Notes and photos stay available. The final reading also opens the next cycle.</p><p id="closePreview" class="notice"></p><div class="row"><button type="button" class="secondary" id="cancelCloseCycle">Cancel</button><button type="submit" class="primary">Close cycle</button></div></form>';
   d.onclose = null;
   $("cancelCloseCycle").onclick = () => d.close();
   $("cc-date").onchange = () => {
     const picked = $("cc-date").value;
     const match = rs.find((r) => r.date === picked);
-    if (match) $("cc-val").value = match.value;
+    $("cc-val").value = match?.value ?? "";
+    $("cc-reset").checked = !!match?.reset;
+    $("cc-val").readOnly = $("cc-reset").disabled = !!match;
+    previewClose();
   };
+  function previewClose() {
+    const date = $("cc-date").value;
+    const val = $("cc-val").value;
+    $("closePreview").textContent =
+      "Enter the actual meter total on the closing date.";
+    if (!val || !E.validDate(date)) return;
+    try {
+      const next = E.closeCycle(
+        s,
+        id,
+        date,
+        Number(val),
+        $("cc-reset").checked,
+      );
+      const cc = next.meters.find((m) => m.id === id).closedCycles.at(-1);
+      const count = scheduledCleanup(next).length;
+      $("closePreview").textContent =
+        (cc.estimatedOpening ? "Estimated · " : "") +
+        units(cc.consumed) +
+        " used · " +
+        units(cc.target) +
+        " target · " +
+        cc.readingCount +
+        " readings" +
+        (count
+          ? ". Your policy will delete " +
+            count +
+            " eligible photos across all meters. Back up first."
+          : "");
+    } catch (e) {
+      $("closePreview").textContent = messageFor(e);
+    }
+  }
+  $("cc-date").onchange();
+  $("cc-val").onchange = $("cc-reset").onchange = previewClose;
   $("closeCycleForm").onsubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
+    saving = true;
     try {
       const closeDate = $("cc-date").value;
       const closingValue = Number($("cc-val").value);
       const reset = !!$("cc-reset").checked;
       const next = E.closeCycle(s, id, closeDate, closingValue, reset);
-      await commit(next);
+      const remove = scheduledCleanup(next);
+      if (remove.length) next.settings.lastCleanup = today();
+      await commit(next, { remove });
+      resetHistory();
       d.close();
       render();
       toast("Cycle closed. New cycle started from " + dt(closeDate) + ".");
     } catch (err) {
       error(err);
+    } finally {
+      saving = false;
     }
   };
   d.showModal();
@@ -1466,26 +1490,102 @@ function readSlabsFromDom() {
   const rows = Array.from(document.querySelectorAll("#slab-list .slab-row"));
   return rows.map((row) => {
     const up = row.querySelector(".slab-upto").value.trim();
-    const rate = Number(row.querySelector(".slab-rate").value);
+    const rate = row.querySelector(".slab-rate").value;
     return { upTo: up === "" ? null : Number(up), rate };
   });
 }
 async function action(a, id, date, button) {
+  if (saving && a !== "dismiss") return;
+  if (["edit", "export", "export-lite", "viewphoto"].includes(a))
+    $("dialog").close();
   if (a === "details") {
     const content = $(button.getAttribute("aria-controls"));
     content.hidden = !content.hidden;
     button.setAttribute("aria-expanded", String(!content.hidden));
-  } else if (a === "jump") {
-    const entry = $("entry-" + id + "-" + date);
-    entry.focus({ preventScroll: true });
-    entry.scrollIntoView({ block: "center" });
   } else if (a === "pick") {
     if (draft.id || draft.meter === id) return;
+    if (
+      dirty &&
+      !(await confirmBox(
+        "Move this reading?",
+        "Use the entered value, note and photo for " + meter(id).name + "?",
+        "Move reading",
+      ))
+    )
+      return;
     captureDraft();
     draft.meter = id;
-    if (draft.date < meter(id).plans[0].start) draft.date = meter(id).plans[0].start;
+    if (draft.date < active(meter(id)).start)
+      draft.date = active(meter(id)).start;
     render();
     document.querySelector('.picker [aria-pressed="true"]').focus();
+  } else if (a === "editor") {
+    editorId = id;
+    navTo("editor");
+  } else if (a === "period") {
+    resetHistory();
+    period = id;
+    render();
+    $("period")?.focus({ preventScroll: true });
+  } else if (["mode", "day", "month", "more"].includes(a)) {
+    if (a === "mode") {
+      historyMode = id;
+      limit = 40;
+    }
+    if (a === "day") day = date;
+    if (a === "month") day = month = id;
+    if (a === "more") limit += 40;
+    refreshTimeline();
+    const target =
+      a === "day"
+        ? ".calendar [aria-pressed=true]"
+        : a === "more"
+          ? ".entry:nth-of-type(" + (limit - 39) + ") .reading"
+          : a === "month"
+            ? ".calendar [aria-pressed=true]"
+            : '[data-action="' + a + '"][data-id="' + id + '"]';
+    document.querySelector(target)?.focus({ preventScroll: a !== "more" });
+  } else if (a === "reading" || a === "actions") {
+    readingSheet(id, a === "reading");
+  } else if (a === "preview") {
+    sheet(
+      "Meter photo",
+      '<img class="photo" alt="Meter photo" src="' + esc(draft.photo) + '">',
+    );
+  } else if (a === "dismiss") {
+    $("dialog").close();
+  } else if (a === "reminder" || a === "appearance") {
+    preferenceSheet(a);
+  } else if (a === "backups") {
+    sheet(
+      "Export backup",
+      option(
+        "export",
+        "backup",
+        "Complete backup",
+        "Readings, settings and photos",
+      ) +
+        option(
+          "export-lite",
+          "export",
+          "Lightweight backup",
+          "Excludes all photos",
+        ),
+    );
+  } else if (a === "photo-storage") {
+    photoStorage();
+  } else if (a === "review-photos") {
+    await reviewPhotos();
+  } else if (a === "clean-photos") {
+    await cleanPhotos();
+  } else if (a === "hide-backup") {
+    sessionStorage.setItem("mw-hide-backup", "1");
+    button.closest(".notice").remove();
+  } else if (a === "guide") {
+    sheet(
+      "Install MeterWise",
+      "<p>On Android, choose Install app or Add to home screen in your browser menu. On iPhone, open Safari and choose Share, then Add to Home Screen.</p>",
+    );
   } else if (a === "cycle-ics" || a === "weekly-ics") {
     exportReminder(meter(id), a === "weekly-ics");
   } else if (a === "summary") {
@@ -1495,13 +1595,17 @@ async function action(a, id, date, button) {
   } else if (a === "print") {
     window.print();
   } else if (a === "go") {
-    if (page === "add") captureDraft();
-    navTo(id);
+    if (page === id || !(await mayLeave())) return;
+    const nested = parentPage[page] || (page === "add" && draft?.id);
+    draft = null;
+    if (nested) finishPage(id);
+    else navTo(id);
   } else if (a === "select") {
     selected = id;
     render();
   } else if (a === "histfilter") {
     hf = id;
+    resetHistory();
     render();
   } else if (a === "setup-add") {
     captureSetupDraft();
@@ -1520,16 +1624,8 @@ async function action(a, id, date, button) {
       setupDraft.splice(Number(id), 1);
       render();
     }
-  } else if (a === "newreading" || a === "opening") {
-    draft = {
-      meter: id,
-      date: date || today(),
-      value: "",
-      photo: null,
-      note: "",
-      reset: false,
-      id: null,
-    };
+  } else if (a === "newreading" || a === "update-meter" || a === "opening") {
+    draft = blankDraft(id, date || today());
     navTo("add");
   } else if (a === "close-cycle") {
     openCloseCycleDialog(id);
@@ -1537,10 +1633,14 @@ async function action(a, id, date, button) {
     const r = s.readings.find((r) => r.id === id);
     draft = { ...r, photo: await readPhoto(id) };
     navTo("add");
-  } else if (a === "cancel-edit") {
-    draft = null;
-    navTo("history");
   } else if (a === "delete") {
+    const item = s.readings.find((r) => r.id === id);
+    if (
+      !item ||
+      E.protectedReading(meter(item.meter), item) ||
+      meter(item.meter).plans[0].start === item.date
+    )
+      return;
     if (
       await confirmBox(
         "Delete reading?",
@@ -1551,7 +1651,7 @@ async function action(a, id, date, button) {
     ) {
       const next = structuredClone(s);
       next.readings = next.readings.filter((r) => r.id !== id);
-      await commit(next);
+      await commit(E.validateBackup(next));
       render();
       toast("Reading deleted.");
     }
@@ -1572,38 +1672,34 @@ async function action(a, id, date, button) {
   else if (a === "removephoto") {
     captureDraft();
     draft.photo = null;
-    render();
+    dirty = true;
+    attachment();
   } else if (a === "export") await exportData(true);
   else if (a === "export-lite") await exportData(false);
   else if (a === "csv") csvExport();
   else if (a === "import") importData();
   else if (a === "add-meter") openAddMeterDialog();
+  else if (a === "add-slab") changeSlabs();
+  else if (a === "remove-slab") changeSlabs(id);
   else if (a === "toggle-archive") {
+    if (!(await mayLeave())) return;
     const next = structuredClone(s);
     const m = next.meters.find((x) => x.id === id);
+    const verb = m.archived ? "Restore" : "Archive";
+    if (
+      !(await confirmBox(
+        verb + " " + m.name + "?",
+        m.archived
+          ? "Show this meter on the dashboard again."
+          : "This hides the meter from the dashboard. All readings remain available in History.",
+        verb,
+        !m.archived,
+      ))
+    )
+      return;
     m.archived = !m.archived;
     await commit(E.validateBackup(next));
-    render();
-    toast(m.archived ? "Meter archived." : "Meter restored.");
-  } else if (a === "add-slab") {
-    const next = structuredClone(s);
-    next.settings.tariff.slabs = readSlabsFromDom();
-    if (next.settings.tariff.slabs.length < 10) {
-      const last = next.settings.tariff.slabs.at(-1);
-      if (last && last.upTo === null) last.upTo = 100;
-      next.settings.tariff.slabs.push({ upTo: null, rate: 8 });
-      s = next;
-      render();
-    }
-  } else if (a === "remove-slab") {
-    const next = structuredClone(s);
-    const slabs = readSlabsFromDom();
-    if (slabs.length > 1) {
-      slabs.splice(Number(id), 1);
-      next.settings.tariff.slabs = slabs;
-      s = next;
-      render();
-    }
+    finishPage("settings", m.archived ? "Meter archived." : "Meter restored.");
   } else if (a === "reset") {
     if (
       await confirmBox(
@@ -1614,6 +1710,8 @@ async function action(a, id, date, button) {
       )
     ) {
       await commit(null);
+      resetHistory();
+      history.replaceState({ page: "dashboard" }, "");
       page = "dashboard";
       draft = null;
       setupDraft = null;
@@ -1622,6 +1720,7 @@ async function action(a, id, date, button) {
       toast("All local data reset.");
     }
   } else if (a === "cancel-schedule") {
+    if (!(await mayLeave())) return;
     if (
       await confirmBox(
         "Cancel schedule change?",
@@ -1635,6 +1734,7 @@ async function action(a, id, date, button) {
         .plans.filter((p) => p.start <= today());
       await commit(next);
       render();
+      dirty = false;
       toast("Schedule change cancelled.");
     }
   } else if (a === "install" && installPrompt) {
@@ -1646,20 +1746,12 @@ async function action(a, id, date, button) {
     swWaiting.postMessage({ type: "SKIP_WAITING" });
   }
 }
-const thumbnails = new IntersectionObserver((entries) => {
-  for (const { target, isIntersecting } of entries) {
-    if (!isIntersecting) continue;
-    thumbnails.unobserve(target);
-    readPhoto(target.parentElement.dataset.id)
-      .then((photo) => { if (target.isConnected && photo) target.src = photo; })
-      .catch(error);
-  }
-});
 function bind() {
   if ($("meterJump")) {
     $("meterJump").onchange = (event) => {
-      const target = [...document.querySelectorAll(".seg button")]
-        .find((button) => button.dataset.id === event.target.value);
+      const target = [...document.querySelectorAll(".seg button")].find(
+        (button) => button.dataset.id === event.target.value,
+      );
       target?.click();
     };
   }
@@ -1671,10 +1763,12 @@ function bind() {
   const activeTab = document.querySelector('.seg [aria-pressed="true"]');
   if (activeTab) {
     const tabs = activeTab.parentElement;
-    tabs.scrollLeft = activeTab.offsetLeft - (tabs.clientWidth - activeTab.offsetWidth) / 2;
+    tabs.scrollLeft =
+      activeTab.offsetLeft - (tabs.clientWidth - activeTab.offsetWidth) / 2;
   }
-  thumbnails.disconnect();
-  document.querySelectorAll(".thumb").forEach((img) => thumbnails.observe(img));
+  if ($("period"))
+    $("period").onchange = (e) => action("period", e.target.value).catch(error);
+  bindSettings();
   const setup = $("setupForm");
   if (setup)
     setup.onsubmit = async (e) => {
@@ -1730,24 +1824,32 @@ function bind() {
     };
   const rf = $("readingForm");
   if (rf) {
-    $("rvalue").oninput = updateDelta;
-    $("rreset").onchange = updateDelta;
-    updateDelta();
-    $("rdate").onchange = () => {
-      captureDraft();
-      updateAddFormContext();
+    rf.oninput = () => {
+      dirty = true;
+      updateDelta();
     };
+    $("rvalue").onwheel = () => $("rvalue").blur();
+    attachment();
+    updateDelta();
     for (const id of ["camera", "gallery"])
       $(id).onchange = async (e) => {
         const file = e.target.files[0];
         if (!file) return;
         captureDraft();
         try {
+          saving = true;
+          rf.inert = true;
           draft.photo = await compress(file);
-          render();
+          dirty = true;
+          attachment();
           toast("Photo attached. Enter the reading manually.");
         } catch (e) {
           error(e);
+        } finally {
+          rf.inert = false;
+          saving = false;
+          e.target.value = "";
+          updateDelta();
         }
       };
     rf.onsubmit = async (e) => {
@@ -1756,6 +1858,7 @@ function bind() {
       saving = true;
       const btn = rf.querySelector("[type=submit]");
       btn.disabled = true;
+      const caption = btn.textContent;
       try {
         captureDraft();
         if (!draft.value.trim()) throw Error("Enter a cumulative reading.");
@@ -1764,6 +1867,7 @@ function bind() {
         if (old && old.date === m.plans[0].start && draft.date !== old.date)
           throw Error("The initial opening date cannot be moved.");
         const r = {
+          ...(old || { createdAt: new Date().toISOString() }),
           id: draft.id || crypto.randomUUID(),
           meter: draft.meter,
           date: draft.date,
@@ -1773,6 +1877,18 @@ function bind() {
           reset: !!draft.reset,
         };
         E.validateReading(s, r, draft.id);
+        if (
+          r.reset &&
+          !old?.reset &&
+          !(await confirmBox(
+            "Start a new baseline?",
+            "Consumption across this meter change will be excluded.",
+            "Confirm reset",
+          ))
+        )
+          return;
+        btn.textContent = "Saving…";
+        rf.inert = true;
         const next = structuredClone(s);
         next.readings = next.readings.filter((x) => x.id !== r.id);
         next.readings.push(r);
@@ -1780,106 +1896,55 @@ function bind() {
         await commit(next, { editedId: r.id });
         const wasEdit = !!draft.id;
         draft = null;
-        navTo(wasEdit ? "history" : "dashboard");
-        toast(
+        if (wasEdit) day = month = "";
+        finishPage(
+          wasEdit ? "history" : "dashboard",
           wasEdit ? "Reading updated." : "Reading saved. Dashboard updated.",
         );
       } catch (e) {
-        error(e);
+        $("readError").textContent = messageFor(e);
+      } finally {
+        saving = false;
+        rf.inert = false;
+        btn.textContent = caption;
         btn.disabled = false;
-      } finally {
-        saving = false;
       }
     };
   }
-  const sf = $("settingsForm");
-  if (sf) {
-    for (const m of s.meters) {
-      const preview = $("preview-" + m.id);
-      const update = () => {
-        const item = { ...m, color: Number($("color-" + m.id).value),
-          icon: $("icon-" + m.id).value, name: $("name-" + m.id).value.trim() || m.name,
-          floor: $("floor-" + m.id).value.trim() };
-        preview.innerHTML = identity(item);
-        const panel = preview.closest(".panel");
-        panel.style.setProperty("--h", palette[item.color][1]);
-        panel.style.setProperty("--sat", item.color === 7 ? "22%" : "66%");
-      };
-      for (const field of ["color-", "icon-", "name-", "floor-"])
-        $(field + m.id).oninput = update;
-    }
-  }
-  if (sf)
-    sf.onsubmit = async (e) => {
-      e.preventDefault();
-      if (saving) return;
-      saving = true;
-      try {
-        const next = structuredClone(s);
-        for (const m of next.meters) {
-          const c = active(m),
-            name = $("name-" + m.id).value.trim(),
-            fl = $("floor-" + m.id).value.trim(),
-            target = Number($("target-" + m.id).value),
-            date = $("schedule-" + m.id).value;
-          if (!name || !Number.isFinite(target) || target <= 0)
-            throw Error("Enter a valid name and target.");
-          m.name = name;
-          m.floor = fl;
-          m.icon = $("icon-" + m.id).value;
-          m.color = Number($("color-" + m.id).value);
-          if (target !== c.target) {
-            m.plans = m.plans.filter((p) => p.start !== c.start);
-            m.plans.push({ start: c.start, day: c.day, target });
-            m.plans = m.plans.map((p) =>
-              p.start > c.start ? { ...p, target } : p,
-            );
-          }
-          if (date) {
-            if (!E.validDate(date) || date < today())
-              throw Error("New schedule must start today or later.");
-            m.plans = m.plans.filter((p) => p.start < date);
-            m.plans.push({ start: date, day: Number(date.slice(8)), target });
-          }
-          m.plans.sort((a, b) => a.start.localeCompare(b.start));
-        }
-        next.settings.reminder = Number($("reminder").value);
-        next.settings.theme = $("theme")?.value || "auto";
-        next.settings.tariff = {
-          enabled: !!$("tariff-enabled")?.checked,
-          currency: $("tariff-currency")?.value.trim() || "₹",
-          fixedCharge: Number($("tariff-fixed")?.value || 0),
-          slabs: readSlabsFromDom(),
-        };
-        await commit(E.validateBackup(next));
-        render();
-        toast("Settings saved.");
-      } catch (e) {
-        error(e);
-      } finally {
-        saving = false;
-      }
-    };
 }
 let swipeStart;
-document.addEventListener("touchstart", (event) => {
-  swipeStart = event.touches.length === 1 && event.target.closest(".meter-grid, .meter-history") &&
-    !event.target.closest("button, input, select, summary, a") ? event.touches[0] : null;
-}, { passive: true });
-document.addEventListener("touchend", (event) => {
-  if (!swipeStart) return;
-  const dx = event.changedTouches[0].clientX - swipeStart.clientX;
-  const dy = event.changedTouches[0].clientY - swipeStart.clientY;
-  swipeStart = null;
-  if (Math.abs(dx) < 65 || Math.abs(dx) < 2 * Math.abs(dy)) return;
-  const buttons = [...document.querySelectorAll(".seg button")];
-  const current = buttons.findIndex((b) => b.getAttribute("aria-pressed") === "true");
-  const next = buttons[current + (dx < 0 ? 1 : -1)];
-  if (next) {
-    next.click();
-    scrollTo(0, 0);
-  }
-}, { passive: true });
+document.addEventListener(
+  "touchstart",
+  (event) => {
+    swipeStart =
+      event.touches.length === 1 &&
+      event.target.closest(".meter-grid, .meter-history") &&
+      !event.target.closest("button, input, select, summary, a")
+        ? event.touches[0]
+        : null;
+  },
+  { passive: true },
+);
+document.addEventListener(
+  "touchend",
+  (event) => {
+    if (!swipeStart) return;
+    const dx = event.changedTouches[0].clientX - swipeStart.clientX;
+    const dy = event.changedTouches[0].clientY - swipeStart.clientY;
+    swipeStart = null;
+    if (Math.abs(dx) < 65 || Math.abs(dx) < 2 * Math.abs(dy)) return;
+    const buttons = [...document.querySelectorAll(".seg button")];
+    const current = buttons.findIndex(
+      (b) => b.getAttribute("aria-pressed") === "true",
+    );
+    const next = buttons[current + (dx < 0 ? 1 : -1)];
+    if (next) {
+      next.click();
+      scrollTo(0, 0);
+    }
+  },
+  { passive: true },
+);
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-action]");
   if (b) action(b.dataset.action, b.dataset.id, b.dataset.date, b).catch(error);
@@ -1887,17 +1952,20 @@ document.addEventListener("click", (e) => {
 window.addEventListener("beforeinstallprompt", (e) => {
   e.preventDefault();
   installPrompt = e;
-  if (s && page === "dashboard") render();
+  if (s && ["dashboard", "settings"].includes(page) && !$("dialog").open)
+    render();
 });
 window.addEventListener("appinstalled", () => {
   installPrompt = null;
   toast("MeterWise installed.");
-  if (s && page === "dashboard") render();
+  if (s && ["dashboard", "settings"].includes(page) && !$("dialog").open)
+    render();
 });
 if ("serviceWorker" in navigator) {
   let refreshing = false;
+  const upgrading = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (!refreshing) {
+    if (upgrading && !refreshing && !dirty && !saving) {
       refreshing = true;
       location.reload();
     }
@@ -1912,7 +1980,12 @@ if ("serviceWorker" in navigator) {
         nw.addEventListener("statechange", () => {
           if (nw.state === "installed" && navigator.serviceWorker.controller) {
             swWaiting = nw;
-            if (db && s && page === "dashboard") render();
+            if (
+              s &&
+              ["dashboard", "settings"].includes(page) &&
+              !$("dialog").open
+            )
+              render();
           }
         });
       });
@@ -1920,7 +1993,8 @@ if ("serviceWorker" in navigator) {
     })
     .then(() => {
       offlineReady = true;
-      if (db && s && page === "dashboard") render();
+      if (s && ["dashboard", "settings"].includes(page) && !$("dialog").open)
+        render();
     })
     .catch(() => {
       offlineReady = false;
@@ -1929,15 +2003,13 @@ if ("serviceWorker" in navigator) {
 (async () => {
   try {
     db = await openDB();
-    s = await readDB("app", "state");
-    photoIds = new Set(await readDB("photos"));
-    if (s) s = E.validateBackup(s);
+    s = await loadLocal();
     applyTheme(s?.settings?.theme || "auto");
-    render();
+    restoreRoute(s && history.state ? history.state : {});
   } catch (e) {
     $("main").innerHTML =
       '<section class="card stack"><h2>Unable to open local data</h2><p>' +
-      esc(e.message) +
+      esc(messageFor(e)) +
       '</p><p class="small">Try a normal browser window with local storage enabled. Your data has not been overwritten.</p><button class="primary" onclick="location.reload()">Retry</button></section>';
   }
 })();

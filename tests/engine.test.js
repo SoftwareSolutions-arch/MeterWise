@@ -4,11 +4,21 @@ const MW = require("../engine.js");
 
 test("bill breakdown applies progressive rates and reports uncovered units", () => {
   const tariff = {
-    enabled: true, fixedCharge: 10,
-    slabs: [{ upTo: 100, rate: 2 }, { upTo: 200, rate: 3 }],
+    enabled: true,
+    fixedCharge: 10,
+    slabs: [
+      { upTo: 100, rate: 2 },
+      { upTo: 200, rate: 3 },
+    ],
   };
   const bill = MW.billBreakdown(125.5, tariff);
-  assert.deepEqual(bill.rows.map((r) => [r.units, r.amount]), [[100, 200], [25.5, 76.5]]);
+  assert.deepEqual(
+    bill.rows.map((r) => [r.units, r.amount]),
+    [
+      [100, 200],
+      [25.5, 76.5],
+    ],
+  );
   assert.equal(bill.total, 286.5);
   assert.equal(bill.total, MW.estimateBill(125.5, tariff));
   assert.equal(MW.billBreakdown(0, tariff).total, 10);
@@ -34,8 +44,20 @@ function makeState(overrides = {}) {
       },
     ],
     readings: [
-      { id: "r1", meter: "narendra", date: "2026-01-01", value: 1000, photo: null },
-      { id: "r2", meter: "umang", date: "2026-01-01", value: 2000, photo: null },
+      {
+        id: "r1",
+        meter: "narendra",
+        date: "2026-01-01",
+        value: 1000,
+        photo: null,
+      },
+      {
+        id: "r2",
+        meter: "umang",
+        date: "2026-01-01",
+        value: 2000,
+        photo: null,
+      },
     ],
     settings: { reminder: 7, lastBackup: null, lastMeter: "narendra" },
     ...overrides,
@@ -65,7 +87,7 @@ test("cycles() keeps active cycle open past renewal day until closed", () => {
   });
 });
 
-test("closeCycle() archives summary, removes old readings, and starts new cycle", () => {
+test("closeCycle() archives summary, retains old readings, and starts new cycle", () => {
   const s = makeState({
     meters: [
       {
@@ -76,8 +98,20 @@ test("closeCycle() archives summary, removes old readings, and starts new cycle"
       },
     ],
     readings: [
-      { id: "r1", meter: "narendra", date: "2026-01-13", value: 1000, photo: null },
-      { id: "r2", meter: "narendra", date: "2026-01-25", value: 1060, photo: null },
+      {
+        id: "r1",
+        meter: "narendra",
+        date: "2026-01-13",
+        value: 1000,
+        photo: null,
+      },
+      {
+        id: "r2",
+        meter: "narendra",
+        date: "2026-01-25",
+        value: 1060,
+        photo: null,
+      },
     ],
   });
   const c = MW.cycles(s.meters[0], "2026-02-16")[0];
@@ -85,19 +119,34 @@ test("closeCycle() archives summary, removes old readings, and starts new cycle"
   assert.equal(calc.overdueDays, 3);
   assert.equal(calc.closed, false);
 
-  const next = MW.closeCycle(s, "narendra", "2026-02-16", 1142, false, "2026-02-20");
+  const next = MW.closeCycle(
+    s,
+    "narendra",
+    "2026-02-16",
+    1142,
+    false,
+    "2026-02-20",
+  );
   assert.equal(next.meters[0].closedCycles.length, 1);
   assert.deepEqual(next.meters[0].closedCycles[0], {
     start: "2026-01-13",
     end: "2026-02-16",
     target: 150,
     consumed: 142,
+    detailed: true,
+    readingCount: 3,
+    estimatedOpening: false,
+    tariff: MW.validateTariff(),
     openingValue: 1000,
     closingValue: 1142,
   });
-  assert.equal(next.readings.length, 1);
-  assert.equal(next.readings[0].date, "2026-02-16");
-  assert.equal(next.readings[0].value, 1142);
+  assert.equal(next.readings.length, 3);
+  assert.deepEqual(
+    next.readings.map((r) => r.value),
+    [1000, 1060, 1142],
+  );
+  assert.equal(next.readings[2].date, "2026-02-16");
+  assert.equal(next.readings[2].value, 1142);
 
   const nextCycle = MW.cycles(next.meters[0], "2026-02-20")[0];
   assert.equal(nextCycle.start, "2026-02-16");
@@ -126,10 +175,34 @@ test("boundary() returns confirmed, interpolated, and carry-forward estimates", 
 test("calculate() computes statuses accurately", () => {
   const s = makeState({
     readings: [
-      { id: "r1", meter: "narendra", date: "2026-01-01", value: 1000, photo: null },
-      { id: "r2", meter: "narendra", date: "2026-01-11", value: 1030, photo: null },
-      { id: "r3", meter: "umang", date: "2026-01-01", value: 2000, photo: null },
-      { id: "r4", meter: "umang", date: "2026-01-11", value: 2100, photo: null },
+      {
+        id: "r1",
+        meter: "narendra",
+        date: "2026-01-01",
+        value: 1000,
+        photo: null,
+      },
+      {
+        id: "r2",
+        meter: "narendra",
+        date: "2026-01-11",
+        value: 1030,
+        photo: null,
+      },
+      {
+        id: "r3",
+        meter: "umang",
+        date: "2026-01-01",
+        value: 2000,
+        photo: null,
+      },
+      {
+        id: "r4",
+        meter: "umang",
+        date: "2026-01-11",
+        value: 2100,
+        photo: null,
+      },
     ],
   });
   const c1 = MW.cycles(s.meters[0], "2026-01-15")[0];
@@ -146,10 +219,35 @@ test("calculate() computes statuses accurately", () => {
 test("consumedBetween() handles meter replacement/reset readings", () => {
   const s = makeState({
     readings: [
-      { id: "r1", meter: "narendra", date: "2026-01-01", value: 1000, photo: null },
-      { id: "r2", meter: "narendra", date: "2026-01-10", value: 1045, photo: null },
-      { id: "r3", meter: "narendra", date: "2026-01-12", value: 0, photo: null, reset: true },
-      { id: "r4", meter: "narendra", date: "2026-01-20", value: 40, photo: null },
+      {
+        id: "r1",
+        meter: "narendra",
+        date: "2026-01-01",
+        value: 1000,
+        photo: null,
+      },
+      {
+        id: "r2",
+        meter: "narendra",
+        date: "2026-01-10",
+        value: 1045,
+        photo: null,
+      },
+      {
+        id: "r3",
+        meter: "narendra",
+        date: "2026-01-12",
+        value: 0,
+        photo: null,
+        reset: true,
+      },
+      {
+        id: "r4",
+        meter: "narendra",
+        date: "2026-01-20",
+        value: 40,
+        photo: null,
+      },
     ],
   });
   const c = MW.cycles(s.meters[0], "2026-01-25")[0];
@@ -160,8 +258,20 @@ test("consumedBetween() handles meter replacement/reset readings", () => {
 test("validateReading() enforces monotonicity unless reset is true", () => {
   const s = makeState({
     readings: [
-      { id: "r1", meter: "narendra", date: "2026-01-01", value: 1000, photo: null },
-      { id: "r2", meter: "narendra", date: "2026-01-10", value: 1050, photo: null },
+      {
+        id: "r1",
+        meter: "narendra",
+        date: "2026-01-01",
+        value: 1000,
+        photo: null,
+      },
+      {
+        id: "r2",
+        meter: "narendra",
+        date: "2026-01-10",
+        value: 1050,
+        photo: null,
+      },
     ],
   });
   assert.throws(

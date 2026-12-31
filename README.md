@@ -16,7 +16,9 @@ IndexedDB is origin-specific. Export a JSON backup from the existing hosted app 
 
 Choose a meter color and icon in Settings, then save. Each meter also displays its number and floor. Swipe left or right on a dashboard or history card to change the filter. Select **Details** for forecasts, reminders and cycle closing. The central **Add Reading** button uses the selected meter for a new draft. Check the meter name before saving.
 
-In History, expand a monthly comparison bar to see its target and change from the previous cycle. Select a highlighted calendar date to jump to that reading. Closed cycles retain totals and boundary readings only.
+History combines readings from all selected meters, newest first. Select **Calendar** for readings on one day or **Cycle comparison & intervals** for each meter’s previous total and recent usage. Use the cycle selector for closed periods. These retain totals and boundary readings only.
+
+In Settings, open a meter to edit its color, icon, target or renewal schedule. Each editor saves independently. Turning off bill estimates keeps your tariff for later.
 
 ## Reports and reminders
 
@@ -28,4 +30,4 @@ The database upgrade moves existing photos into a separate IndexedDB store autom
 
 ## Validation
 
-Run `npm ci`, then `npm test`. Install Chromium with `npx playwright install chromium --only-shell` and run `npm run test:e2e`. Playwright starts a local server and blocks service workers to isolate browser tests from cache updates. Offline installation requires separate testing.
+Run `npm ci`, then `npm test`. Install Chromium with `npx playwright install chromium --only-shell` and run `npm run test:e2e`. Playwright starts a local server with disposable browser profiles. The offline suite enables the service worker, verifies the cache and disconnects the browser from the network. Actual installation requires a device check.
